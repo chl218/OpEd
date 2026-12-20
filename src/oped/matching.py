@@ -71,6 +71,8 @@ class Match:
     start: float
     end: float
     confidence: float
+    ref_start: float = 0.0          # the part of the reference the span lines up with,
+    ref_end: float | None = None    # in seconds from the reference's first frame
 
 
 def _cross_correlation(ref: np.ndarray, ep: np.ndarray) -> np.ndarray:
@@ -142,7 +144,121 @@ def find_reference(ref: np.ndarray, ep: np.ndarray, fps: float = FPS) -> Match |
     span_len = last - first + 1
     conf = float(s[first:last + 1].mean()) * min(1.0, span_len / (0.5 * m))
     return Match(start=(t + lo + first) / fps, end=(t + lo + last + 1) / fps,
-                 confidence=conf)
+                 confidence=conf, ref_start=(lo + first) / fps, ref_end=(lo + last + 1) / fps)
+
+
+# ------------------------------------------------------- different versions
+
+VARIANT_CHUNK = 6.0       # seconds of reference per piece
+VARIANT_HOP = 3.0         # step between pieces
+VARIANT_SHIFT = 30.0      # most music inserted or removed between two consecutive pieces
+VARIANT_MIN_PIECES = 3
+
+
+def _region(n: int, kind: Kind) -> tuple[int, int]:
+    """Frames where an OP (first OP_REGION) or an ED (last ED_REGION) is looked for."""
+    return (0, int(n * OP_REGION)) if kind == "OP" else (int(n * (1 - ED_REGION)), n)
+
+
+def find_variant(ref: np.ndarray, ep: np.ndarray, kind: Kind, fps: float = FPS) -> Match | None:
+    """Locate a different version of ``ref`` (the same music re-edited: sections inserted,
+    removed or slightly re-timed), where ``find_reference`` finds no single alignment.
+
+    The reference is cut into ``VARIANT_CHUNK`` pieces every ``VARIANT_HOP`` seconds (plus
+    one ending at its last frame), and each piece is located with ``find_reference`` in the
+    kind's region of the episode (an OP in the first ``OP_REGION``, an ED in the last
+    ``ED_REGION``, which keeps a theme cue inside the episode out). Pieces matching at
+    >= HIGH are chained in reference order: each next piece must lie later in the episode,
+    shifted by at most ``VARIANT_SHIFT`` s against its reference distance. The longest
+    chain of >= ``VARIANT_MIN_PIECES`` pieces spans the match, from its first piece's start
+    to its last piece's end; confidence is the mean of its pieces' confidences."""
+    ref = np.asarray(ref, dtype=np.float64)
+    ep = np.asarray(ep, dtype=np.float64)
+    m, n = len(ref), len(ep)
+    c, h = round(VARIANT_CHUNK * fps), round(VARIANT_HOP * fps)
+    if m < c or n == 0:
+        return None
+    lo, hi = _region(n, kind)
+    region = ep[lo:hi]
+    starts = list(range(0, m - c + 1, h))
+    if starts[-1] != m - c:
+        starts.append(m - c)
+    hits: list[tuple[float, float, float, float, float]] = []
+    for s in starts:  # (ref pos, ep start, ep end, conf, ref end)
+        mt = find_reference(ref[s:s + c], region, fps)
+        if mt is not None and mt.confidence >= HIGH:
+            hits.append((s / fps + mt.ref_start, lo / fps + mt.start, lo / fps + mt.end,
+                         mt.confidence, s / fps + mt.ref_end))
+    if not hits:
+        return None
+    best = [1] * len(hits)
+    prev = [-1] * len(hits)
+    for j in range(len(hits)):
+        for i in range(j):
+            d_ref = hits[j][0] - hits[i][0]
+            d_ep = hits[j][1] - hits[i][1]
+            if d_ep > 0 and abs(d_ep - d_ref) <= VARIANT_SHIFT and best[i] + 1 > best[j]:
+                best[j], prev[j] = best[i] + 1, i
+    j = int(np.argmax(best))
+    if best[j] < VARIANT_MIN_PIECES:
+        return None
+    chain = []
+    while j >= 0:
+        chain.append(hits[j])
+        j = prev[j]
+    chain.reverse()
+    last = max(chain, key=lambda x: x[2])
+    return Match(start=chain[0][1], end=last[2],
+                 confidence=float(np.mean([x[3] for x in chain])),
+                 ref_start=chain[0][0], ref_end=last[4])
+
+
+# ------------------------------------------------------------------ growing
+
+GROW_MAX = 60.0      # seconds a match may grow past each end of the reference
+GROW_THRESHOLD = 0.9  # growth crosses only near-identical audio (the same recording)...
+GROW_SMOOTH = 5       # ...smoothed over 0.5 s, so an edge lands within a few frames
+
+
+def _grow_frames(s: np.ndarray) -> int:
+    """How many leading frames of ``s`` (per-frame similarity, outward from an edge) keep
+    matching: the run before the smoothed similarity first drops below GROW_THRESHOLD.
+
+    The bar is higher than detection's THRESHOLD on purpose: next to an OP there is often
+    music that is only similar (a teaser's closing cue), and the match must not grow into
+    it; the OP's own audio past a short reference is the same recording (>= 0.95)."""
+    if len(s) == 0:
+        return 0
+    smooth = _moving_average(s, min(GROW_SMOOTH, len(s)))
+    below = np.flatnonzero(smooth < GROW_THRESHOLD)
+    return int(below[0]) if below.size else len(s)
+
+
+def grow(m: Match, ref_ep: np.ndarray, ref_origin: float, ep: np.ndarray,
+         fps: float = FPS, limit: float = GROW_MAX) -> Match:
+    """Extend ``m`` past the reference while ``ep`` keeps matching the reference episode.
+
+    ``ref_ep`` is the reference episode's features and ``ref_origin`` the time in it of the
+    reference's first frame, so ``m.start`` lines up with ``ref_origin + m.ref_start`` there
+    (and ``m.end`` with ``ref_origin + m.ref_end``). Each edge moves outward frame by frame
+    for as long as the two episodes still carry the same audio at that alignment (smoothed
+    similarity >= GROW_THRESHOLD), by at most ``limit`` seconds and never past either file. This finds the
+    whole OP/ED when the user marked only part of it. Confidence is unchanged."""
+    ref_ep = np.asarray(ref_ep, dtype=np.float64)
+    ep = np.asarray(ep, dtype=np.float64)
+    cap = round(limit * fps)
+    ref_end = m.ref_end if m.ref_end is not None else m.ref_start + (m.end - m.start)
+
+    e, r = round(m.start * fps), round((ref_origin + m.ref_start) * fps)
+    k = max(0, min(cap, e, r)) if e <= len(ep) and r <= len(ref_ep) else 0
+    back = _grow_frames((ep[e - k:e][::-1] * ref_ep[r - k:r][::-1]).sum(axis=1)) if k else 0
+
+    e, r = round(m.end * fps), round((ref_origin + ref_end) * fps)
+    k = max(0, min(cap, len(ep) - e, len(ref_ep) - r))
+    fwd = _grow_frames((ep[e:e + k] * ref_ep[r:r + k]).sum(axis=1)) if k else 0
+
+    return Match(start=m.start - back / fps, end=m.end + fwd / fps, confidence=m.confidence,
+                 ref_start=m.ref_start - back / fps, ref_end=ref_end + fwd / fps)
 
 
 # ---------------------------------------------------------------- discovery

@@ -244,3 +244,107 @@ def test_diagonal_run_closes_gaps_of_at_most_disc_gap(gap, expected):
     a, b = _diag_with_gap(gap)
     i, j, length = _diagonal_run(a, [b])
     assert length == expected and i == j
+
+
+# ---- a different version of the OP/ED (re-edited: music inserted between its pieces) ----
+from fixtures import ED_PCM  # noqa: E402
+from oped.matching import find_variant  # noqa: E402
+
+_PIECE = 17.5  # the 70 s ED in four pieces, 10 s of other music after each of the first three
+
+
+def _re_edited_ed(seed):
+    parts = []
+    for i in range(4):
+        parts.append(ED_PCM[round(i * _PIECE * SR):round((i + 1) * _PIECE * SR)])
+        if i < 3:
+            parts.append(melody(300 + 10 * seed + i, 10) * 0.8)
+    return np.concatenate(parts)
+
+
+@functools.lru_cache(maxsize=None)
+def variant_episode(at=1150.0, fragment_at=None, seed=3):
+    pcm = episode(None, total=1300, seed=seed)
+    v = _re_edited_ed(seed)
+    pos = round(at * SR)
+    pcm[pos:pos + len(v)] = v
+    if fragment_at is not None:  # a 20 s theme cue from the ED inside the episode
+        frag = ED_PCM[round(20 * SR):round(40 * SR)]
+        pcm[round(fragment_at * SR):round(fragment_at * SR) + len(frag)] = frag
+    return feats(pcm)
+
+
+@functools.lru_cache(maxsize=None)
+def ed_ref():
+    return feats(ED_PCM)
+
+
+def test_re_edited_ed_defeats_a_single_alignment():
+    m = find_reference(ed_ref(), variant_episode())
+    assert m is None or m.confidence < WEAK
+
+
+def test_variant_finds_the_whole_re_edited_ed():
+    m = find_variant(ed_ref(), variant_episode(), "ED")
+    assert m.start == pytest.approx(1150, abs=0.5)
+    assert m.end == pytest.approx(1150 + 70 + 30, abs=0.5)
+    assert m.confidence >= HIGH  # the pieces themselves match well
+
+
+def test_variant_ignores_a_theme_cue_outside_the_ed_region():
+    m = find_variant(ed_ref(), variant_episode(fragment_at=300.0), "ED")
+    assert m.start == pytest.approx(1150, abs=0.5)
+
+
+def test_variant_only_searches_the_kind_region():
+    # the same re-edited music early in the file is an ED out of place: not found as an ED
+    assert find_variant(ed_ref(), variant_episode(at=200.0), "ED") is None
+
+
+def test_variant_absent_or_different_music_is_none():
+    assert find_variant(ed_ref(), feats(episode(None, total=1300, seed=4)), "ED") is None
+    other = feats(melody(42, 70))
+    assert find_variant(other, variant_episode(), "ED") is None
+    assert find_variant(ed_ref()[:0], variant_episode(), "ED") is None
+
+
+# ---- growing a match past the reference, against the reference episode's audio ----
+from oped.matching import GROW_MAX, grow  # noqa: E402
+
+
+def _grown(ref_from, ref_to, op_at=300.0, seed=5, limit=GROW_MAX):
+    ref_ep = ep_feats(100)                 # reference episode: the 60 s OP at 100..160
+    ep = ep_feats(op_at, seed=seed)
+    piece = ref_ep[round(ref_from * FPS):round(ref_to * FPS)]
+    m = find_reference(piece, ep)
+    return m, grow(m, ref_ep, ref_from, ep, limit=limit)
+
+
+def test_match_records_the_reference_part_it_covers():
+    m = find_reference(ref_feats(), ep_feats(-10))   # first 10 s of the OP cut off
+    assert m.ref_start == pytest.approx(10, abs=0.3) and m.ref_end == pytest.approx(60, abs=0.3)
+
+
+def test_a_reference_marked_inside_the_op_grows_to_the_whole_op():
+    m, g = _grown(115, 140)                          # the user marked 25 s of the 60 s OP
+    assert (m.start, m.end) == pytest.approx((315, 340), abs=0.5)
+    assert (g.start, g.end) == pytest.approx((300, 360), abs=0.5)
+    assert g.confidence == m.confidence
+    assert (g.ref_start, g.ref_end) == pytest.approx((-15, 45), abs=0.5)
+
+
+def test_a_whole_reference_does_not_grow_into_other_audio():
+    m, g = _grown(100, 160)
+    assert (g.start, g.end) == pytest.approx((m.start, m.end), abs=0.3)
+
+
+def test_growth_is_limited_and_stops_at_the_file_start():
+    _m, g = _grown(115, 140, limit=5.0)
+    assert (g.start, g.end) == pytest.approx((310, 345), abs=0.5)
+    _m, g = _grown(115, 140, op_at=-5.0)             # the episode starts 5 s into the OP
+    assert g.start == pytest.approx(0, abs=0.15) and g.end == pytest.approx(55, abs=0.5)  # frame 0 is half padding
+
+
+def test_variant_records_the_reference_part_it_covers():
+    m = find_variant(ed_ref(), variant_episode(), "ED")
+    assert m.ref_start == pytest.approx(0, abs=0.5) and m.ref_end == pytest.approx(70, abs=0.5)

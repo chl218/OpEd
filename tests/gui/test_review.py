@@ -6,7 +6,7 @@ from PySide6.QtTest import QTest
 
 from conftest import FakePlayer
 from oped.gui import cut_panel, main_window
-from oped.gui.cut_panel import CutPanel, edge_plan, parse_time
+from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time
 from oped.gui.main_window import MainWindow
 from oped.media import MediaInfo
 from oped.project import Cut, EpisodeState, Project
@@ -75,7 +75,12 @@ def test_nudge_cannot_invert_or_leave_file(qtbot):
     assert c.end == 100
 
 
-def test_changed_emitted_and_add_cut_and_delete(qtbot):
+def plain_cut(monkeypatch):
+    monkeypatch.setattr(cut_panel, "ask_new_cut", lambda parent, default: (cut_panel.PLAIN_CUT, ""))
+
+
+def test_changed_emitted_and_add_cut_and_delete(qtbot, monkeypatch):
+    plain_cut(monkeypatch)
     p, fp, panel = make_panel(qtbot, [Cut("a", 10, 20), Cut("b", 30, 40)], pos=95.0, duration=100)
     cuts = p.episodes["E1.mkv"].cuts
     with qtbot.waitSignal(panel.changed, timeout=1000):
@@ -118,10 +123,46 @@ def test_time_edit_rejects_bad_input(qtbot):
     assert p.episodes["E1.mkv"].cuts[0].start == pytest.approx(150.5)
     assert not panel.edit_time(0, "start", "garbage")
     assert "red" in panel.time_edit_widget(0, "start").styleSheet()
-    assert not panel.edit_time(0, "start", "9:00.0")  # past end
+    assert not panel.edit_time(0, "start", "23:20.0")  # no room left in the file
     assert not panel.edit_time(0, "end", "99:00.0")  # past duration
+    assert not panel.edit_time(0, "end", "0:00.0")  # no room before it
     assert p.episodes["E1.mkv"].cuts[0].start == pytest.approx(150.5)
     assert "red" in panel.time_edit_widget(0, "end").styleSheet()
+
+
+@pytest.mark.parametrize("cut,edge,text,expected", [
+    ((0, 60), "start", "1:30.0", (90, 150)),     # start past the end carries the end along
+    ((300, 360), "end", "4:00.0", (180, 240)),   # end before the start carries the start back
+    ((0, 60), "start", "23:00.0", (1380, 1400)),  # clamped to the end of the file
+    ((100, 160), "end", "0:20.0", (0, 20)),      # clamped to the start of the file
+])
+def test_typed_edge_past_the_other_moves_the_cut(qtbot, cut, edge, text, expected):
+    p, fp, panel = make_panel(qtbot, [Cut("a", *cut)])
+    assert panel.edit_time(0, edge, text)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == pytest.approx(expected)
+    assert c.edited
+
+
+def test_add_cut_then_type_a_later_start_keeps_it(qtbot, monkeypatch):
+    """Regression: after + Add cut at 0:00 (0:00-1:00), typing start 1:30 was rejected
+    silently, and the next edit's refresh reset the field to 00:00.000."""
+    plain_cut(monkeypatch)
+    p, fp, panel = make_panel(qtbot, [], pos=0.0)
+    panel.show()
+    qtbot.waitExposed(panel)
+    QTest.mouseClick(panel.add_button, Qt.LeftButton)
+    start = panel.time_edit_widget(0, "start")
+    QTest.mouseDClick(start, Qt.LeftButton)
+    QTest.keyClicks(start, "1:30.000")
+    QTest.keyClick(start, Qt.Key_Return)
+    end = panel.time_edit_widget(0, "end")
+    QTest.mouseDClick(end, Qt.LeftButton)
+    QTest.keyClicks(end, "3:00.000")
+    QTest.keyClick(end, Qt.Key_Return)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == pytest.approx((90, 180))
+    assert "01:30.000" in panel.row_texts()[0] and "03:00.000" in panel.row_texts()[0]
 
 
 def test_set_episode_resets_selection(qtbot):
@@ -577,3 +618,74 @@ def test_deleting_other_cuts_does_not_ask(qtbot, monkeypatch):
     panel.set_episode(p, "E2.mkv", 400, 24.0)
     panel.delete(0)                                    # a matched proposal elsewhere
     assert len(p.references) == 1
+
+
+# ---- + Add cut asks OP / ED / plain cut; OP or ED makes it a reference at once ----
+@pytest.mark.parametrize("pos,kind", [(100.0, "OP"), (1000.0, "ED")])
+def test_add_cut_as_op_or_ed_makes_a_confirmed_reference(qtbot, monkeypatch, pos, kind):
+    asked = []
+    monkeypatch.setattr(cut_panel, "ask_new_cut",
+                        lambda parent, default: asked.append(default) or default)
+    p, fp, panel = make_panel(qtbot, [], pos=pos, duration=1400)
+    panel.add_cut()
+    assert asked == [(kind, f"{kind} 1")]        # suggested from where the player is
+    (c,) = p.episodes["E1.mkv"].cuts
+    (ref,) = p.references
+    assert (ref.kind, ref.label, ref.episode, ref.confirmed) == (kind, f"{kind} 1", "E1.mkv", True)
+    assert (ref.start, ref.end) == (c.start, c.end) == (pos, pos + 60)
+    assert c.reference_id == ref.id
+    assert f"{kind} 1" in panel.row_texts()[0]
+    assert panel.edit_time(0, "end", "2:00:00.0") is False  # past the file: still refused
+    panel.edit_time(0, "start", format_time(pos + 5))
+    assert ref.start == pos + 5                     # editing the cut moves the reference
+
+
+def test_add_cut_numbers_labels_per_kind(qtbot, monkeypatch):
+    monkeypatch.setattr(cut_panel, "ask_new_cut", lambda parent, default: default)
+    p, fp, panel = make_panel(qtbot, [], pos=100.0, duration=1400)
+    panel.add_cut()
+    fp.seek(300.0)
+    panel.add_cut()
+    assert [r.label for r in p.references] == ["OP 1", "OP 2"]
+
+
+def test_add_plain_cut_makes_no_reference(qtbot, monkeypatch):
+    plain_cut(monkeypatch)
+    p, fp, panel = make_panel(qtbot, [], pos=100.0, duration=1400)
+    panel.add_cut()
+    (c,) = p.episodes["E1.mkv"].cuts
+    assert c.reference_id is None and p.references == []
+
+
+def test_cancelled_add_cut_adds_nothing(qtbot, monkeypatch):
+    monkeypatch.setattr(cut_panel, "ask_new_cut", lambda parent, default: None)
+    p, fp, panel = make_panel(qtbot, [], pos=100.0, duration=1400)
+    with qtbot.assertNotEmitted(panel.changed):
+        panel.add_cut()
+    assert p.episodes["E1.mkv"].cuts == [] and p.references == []
+
+
+@pytest.mark.parametrize("choice,expected", [
+    ("Plain cut", (cut_panel.PLAIN_CUT, "")),
+    ("ED", ("ED", "ED 1")),
+])
+def test_real_add_cut_dialog(qtbot, choice, expected):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication, QComboBox, QDialog, QLineEdit
+
+    seen = {}
+
+    def answer():
+        dlg = QApplication.activeModalWidget()
+        assert isinstance(dlg, QDialog)
+        seen["title"] = dlg.windowTitle()
+        combo = dlg.findChild(QComboBox)
+        seen["items"] = [combo.itemText(i) for i in range(combo.count())]
+        combo.setCurrentText(choice)
+        seen["label_enabled"] = dlg.findChild(QLineEdit).isEnabled()
+        dlg.accept()
+
+    QTimer.singleShot(0, answer)
+    assert cut_panel.ask_new_cut(None, ("OP", "OP 1")) == expected
+    assert seen["title"] == "Add cut" and seen["items"] == ["OP", "ED", "Plain cut"]
+    assert seen["label_enabled"] is (choice != "Plain cut")

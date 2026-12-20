@@ -27,8 +27,11 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
 ## Workflow
 
 1. Open folder: choose the season folder (episodes at its top level; subfolders are not scanned for episodes).
-2. Optional: mark the OP/ED in one episode. Select the episode, add a cut (Ctrl+N), set its start and end (I/O, or type times), then "Mark as reference". Give it a kind and label.
+2. Optional: mark the OP/ED in one episode. Select the episode and add a cut (Ctrl+N). It asks for OP, ED or a plain cut (and a label); an OP or ED becomes the reference for the other episodes straight away. Set its start and end (I/O, or type times). "Mark as reference" turns an existing cut into one.
 3. Scan: OpEd fingerprints the audio and looks for the reference in every other episode. Each hit becomes a proposed cut. Candidate references found automatically are shown for you to confirm before the scan runs.
+   - A hit grows past the reference (up to 60 s at each end) while the episode carries the same audio as the reference episode, so marking only part of an OP/ED still finds all of it elsewhere. The reference's own cut stays as you marked it.
+   - An ED that ends within 2 minutes of the end of the file runs to the end (what follows is usually black).
+   - A re-edited version of the OP/ED (the same music with sections added or removed, often in a pilot) is found piece by piece. It is proposed as weak and flagged "different version", so check it. Music that occurs in only one episode cannot be found; add that cut by hand.
 4. Review: step through episodes and cuts, preview the edges, adjust, approve or reject (shortcuts below). "Approve all high" approves every proposed cut with high confidence and also every manual cut: the reference's own cut and cuts you added by hand (Ctrl+N), even an untouched 60 s placeholder, so check or delete those first.
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
@@ -89,7 +92,7 @@ Confidence thresholds (`src/oped/project.py`): 0.85 and above is high, 0.65 up t
 uv run pytest
 ```
 
-The full suite takes about 4.5 minutes and needs ffmpeg and ffprobe on PATH; media tests are skipped when ffmpeg is missing, and a skipped run verifies nothing. Tests generate their own synthetic media, so no real episodes are needed. Verified on Windows only; Linux and macOS are untested.
+The full suite takes about 4.5 minutes and needs ffmpeg and ffprobe on PATH; media tests are skipped when ffmpeg is missing, and a skipped run verifies nothing. Tests generate their own synthetic media, so no real episodes are needed. Optional checks against real episodes (`uv run pytest -m samples`) read season folders under the git-ignored `samples/`, each with an `expected_cuts.txt`; they are not run by default. Verified on Windows only; Linux and macOS are untested.
 
 ## Known limits
 

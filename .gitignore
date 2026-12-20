@@ -7,3 +7,6 @@ __pycache__/
 build/
 dist/
 .coverage
+
+# real episodes for local-only tests; copyrighted, never commit
+samples/

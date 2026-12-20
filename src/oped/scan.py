@@ -6,6 +6,18 @@ that came from a reference; approved, rejected, edited (``Cut.edited``) and hand
 shorter interval) an approved, rejected or edited cut of the same reference is skipped.
 An episode's cuts are left sorted by start.
 
+An ED match that ends within ``ED_TAIL`` seconds of the end of the file is extended to the
+end: what follows is usually black. The reference's own cut is left as the user marked it.
+
+When no single alignment matches (``find_reference`` below WEAK), ``find_variant`` looks
+for a different version of the reference (the same music re-edited). Such a match is
+proposed at weak confidence at most, with the flag ``<label> match weak (different
+version)``, so it is reviewed and never taken by "Approve all high".
+
+Every match then grows past the reference (``grow``, up to ``GROW_MAX`` per edge) while the
+episode keeps matching the reference episode's audio, so a reference marked inside the
+OP/ED still finds the whole of it elsewhere.
+
 Failure handling: if features cannot be built for an episode, or the reference itself is
 unusable (its episode is missing from the project, or its span is empty or beyond the
 episode), the episode gets the flag ``Scan failed: <reason>``, its existing proposals for
@@ -13,6 +25,7 @@ that reference are left untouched, and the scan continues with the other episode
 """
 from __future__ import annotations
 
+from dataclasses import replace
 from pathlib import Path
 from typing import Callable
 
@@ -20,24 +33,42 @@ import numpy as np
 
 from oped.discovery import Season
 from oped.fingerprint import FPS, episode_features
-from oped.matching import discover_references, find_reference
+from oped.matching import discover_references, find_reference, find_variant, grow
 from oped.media import Tools, probe
 from oped.project import HIGH, WEAK, Cut, Project, Reference, new_id
 
 FeatureSource = Callable[[str], np.ndarray]
+DurationSource = Callable[[str], float]
+
+ED_TAIL = 120.0  # an ED ending at most this many seconds before the end runs to the end
 
 
-def make_feature_source(tools: Tools, season: Season, cache_dir: Path | None) -> FeatureSource:
-    """File name -> features, via ``probe`` + ``episode_features``, memoised in memory."""
-    paths = {ep.video.name: ep.video for ep in season.episodes}
-    memo: dict[str, np.ndarray] = {}
+class SeasonFeatures:
+    """File name -> features, via ``probe`` + ``episode_features``, memoised in memory.
+    ``duration(name)`` gives the probed duration from the same probe."""
 
-    def source(name: str) -> np.ndarray:
-        if name not in memo:
-            memo[name] = episode_features(tools, probe(tools, paths[name]), cache_dir)
-        return memo[name]
+    def __init__(self, tools: Tools, season: Season, cache_dir: Path | None):
+        self._tools, self._cache_dir = tools, cache_dir
+        self._paths = {ep.video.name: ep.video for ep in season.episodes}
+        self._infos: dict[str, object] = {}
+        self._memo: dict[str, np.ndarray] = {}
 
-    return source
+    def _info(self, name: str):
+        if name not in self._infos:
+            self._infos[name] = probe(self._tools, self._paths[name])
+        return self._infos[name]
+
+    def __call__(self, name: str) -> np.ndarray:
+        if name not in self._memo:
+            self._memo[name] = episode_features(self._tools, self._info(name), self._cache_dir)
+        return self._memo[name]
+
+    def duration(self, name: str) -> float:
+        return float(self._info(name).duration)
+
+
+def make_feature_source(tools: Tools, season: Season, cache_dir: Path | None) -> SeasonFeatures:
+    return SeasonFeatures(tools, season, cache_dir)
 
 
 def _overlap_fraction(a0: float, a1: float, b0: float, b1: float) -> float:
@@ -50,8 +81,24 @@ def _reason(exc: Exception) -> str:
     return str(exc.args[0]) if isinstance(exc, KeyError) and exc.args else str(exc)
 
 
+def variant_flag(label: str) -> str:
+    return f"{label} match weak (different version)"
+
+
+def _ed_end(name: str, end: float, duration: DurationSource | None) -> float:
+    """``end``, or the end of the file if at most ``ED_TAIL`` seconds remain after it."""
+    if duration is None:
+        return end
+    try:
+        total = float(duration(name))
+    except Exception:  # noqa: BLE001 - no duration: keep the match as found
+        return end
+    return total if end <= total <= end + ED_TAIL else end
+
+
 def scan(project: Project, feats: FeatureSource,
-         progress: Callable[[str, float], None] | None = None) -> None:
+         progress: Callable[[str, float], None] | None = None,
+         duration: DurationSource | None = None) -> None:
     refs = [r for r in project.references if r.confirmed]
     ref_cache: dict[str, np.ndarray | Exception] = {}
     feat_cache: dict[str, np.ndarray | Exception] = {}
@@ -97,14 +144,23 @@ def scan(project: Project, feats: FeatureSource,
                     proposals.append(Cut(new_id(), ref.start, ref.end, "proposed", ref.id, None))
                 else:
                     piece = reference_features(ref)
-                    m = find_reference(piece, episode_feats(name))
+                    ep = episode_feats(name)
+                    m = find_reference(piece, ep)
                     if m is None or m.confidence < WEAK:
+                        v = find_variant(piece, ep, ref.kind)
+                        # a re-edited version is assembled from pieces: at best weak
+                        m = None if v is None else replace(v, confidence=min(v.confidence, WEAK))
+                        if m is not None:
+                            flags.append(variant_flag(ref.label))
+                    elif m.confidence < HIGH:
+                        flags.append(f"{ref.label} match weak")
+                    if m is None:
                         flags.append(f"No {ref.label} found")
                     else:
-                        if m.confidence < HIGH:
-                            flags.append(f"{ref.label} match weak")
+                        m = grow(m, episode_feats(ref.episode), ref.start, ep)
+                        end = _ed_end(name, m.end, duration) if ref.kind == "ED" else m.end
                         proposals.append(
-                            Cut(new_id(), m.start, m.end, "proposed", ref.id, m.confidence))
+                            Cut(new_id(), m.start, end, "proposed", ref.id, m.confidence))
             except Exception as exc:  # noqa: BLE001
                 msg = f"Scan failed: {_reason(exc)}"
                 if msg not in flags:

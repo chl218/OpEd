@@ -24,3 +24,5 @@ packages = ["src/oped"]
 [tool.pytest.ini_options]
 testpaths = ["tests"]
 pythonpath = ["tests"]
+markers = ["samples: real episodes in samples/ (local only, never in CI); run with -m samples"]
+addopts = '-m "not samples"'

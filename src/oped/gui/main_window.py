@@ -51,7 +51,7 @@ from .workers import Worker
 AUTOSAVE_MS = 500
 TOOL_CHECK_TIMEOUT = 5.0
 NO_CANDIDATES_MESSAGE = ("No repeating opening/ending found — mark one by hand: select an "
-                         "episode, Ctrl+N, then Mark as reference.")
+                         "episode, Ctrl+N and choose OP or ED, then Scan.")
 OVERWRITE_LIST_MAX = 10
 # Shortcuts that only navigate or play; everything else edits cuts and is blocked while busy.
 _SAFE_WHILE_BUSY = {"Space", "Tab", "Up", "Down", "PageUp", "PageDown"}
@@ -772,7 +772,7 @@ class MainWindow(QMainWindow):
         feats = self._feats
 
         def work(progress):
-            scan(snapshot, feats, progress)
+            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None))
             return snapshot
 
         self._set_busy("Scanning")

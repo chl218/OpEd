@@ -9,7 +9,7 @@ from conftest import FakePlayer, raise_
 from fixtures import episode, episode_with
 from oped.export import EpisodeResult, output_folder
 from oped.fingerprint import features_from_pcm
-from oped.gui import main_window
+from oped.gui import cut_panel, main_window
 from oped.gui.main_window import CandidatesDialog, EpisodePickDialog, MainWindow, summarize
 from oped.gui.workers import Worker
 from oped.media import MediaInfo, ToolsMissing
@@ -136,7 +136,7 @@ def test_no_candidates_shows_message(qtbot, window_with_project, monkeypatch):
     w.start_scan()
     qtbot.waitUntil(lambda: idle(w), timeout=20000)
     assert ("No repeating opening/ending found — mark one by hand: select an episode, "
-            "Ctrl+N, then Mark as reference.") in w.banner.text()
+            "Ctrl+N and choose OP or ED, then Scan.") in w.banner.text()
     assert p.references == [] and not any(st.scanned for st in p.episodes.values())
 
 
@@ -459,6 +459,8 @@ def test_rescan_keeps_decisions_edits_and_a_deleted_reference_stays_deleted(qtbo
     cp.select(0)
     cp.nudge(1.0)                         # edit the OP reference's own cut
     w.player.seek(200.0)
+    monkeypatch.setattr(cut_panel, "ask_new_cut",
+                        lambda parent, default: (cut_panel.PLAIN_CUT, ""))
     cp.add_cut()                          # hand-added cut at 200..260
     cp.select([c.reference_id for c in cp._cuts()].index("ed"))
     cp.delete(cp.selected)                # delete the ED reference (E3's ED proposal goes)

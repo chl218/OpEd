@@ -8,8 +8,8 @@ import oped.scan as scan_mod
 from fixtures import episode, episode_with
 from oped.fingerprint import features_from_pcm
 from oped.matching import Match
-from oped.project import Cut, EpisodeState, Project, Reference
-from oped.scan import make_feature_source, propose_references, scan
+from oped.project import Cut, EpisodeState, Project, Reference, confidence_level
+from oped.scan import ED_TAIL, make_feature_source, propose_references, scan
 
 TOTAL = 200
 
@@ -113,6 +113,7 @@ def test_weak_match_flagged(monkeypatch):
 def test_below_weak_is_no_match(monkeypatch):
     p, fs = _three()
     monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: Match(40, 100, 0.5))
+    monkeypatch.setattr(scan_mod, "find_variant", lambda r, e, kind: None)
     scan(p, fs.__getitem__)
     assert p.episodes["E2.mkv"].cuts == [] and "No OP 1 found" in p.episodes["E2.mkv"].flags
 
@@ -260,3 +261,100 @@ def test_rescan_sorts_cuts_by_start():
     scan(p, fs.__getitem__)
     starts = [c.start for c in p.episodes["E2.mkv"].cuts]
     assert len(starts) == 2 and starts == sorted(starts)
+
+
+# ---- an ED that ends near the end of the file runs to the end ----
+def _ed_project(kind="ED"):
+    p, fs = _three()
+    p.references[:] = [Reference("e", kind, kind, "E1.mkv", 90, 150)]
+    return p, fs
+
+
+@pytest.mark.parametrize("kind,duration,expected_end", [
+    ("ED", 2736.3, 2736.3),             # 5 s of black after the ED: swallowed
+    ("ED", 2731.3 + ED_TAIL, 2731.3 + ED_TAIL),  # exactly at the limit
+    ("ED", 2731.4 + ED_TAIL, 2731.3),   # just past the limit: left as matched
+    ("OP", 2736.3, 2731.3),             # only an ED is extended
+])
+def test_ed_near_file_end_extends_to_the_end(monkeypatch, kind, duration, expected_end):
+    p, fs = _ed_project(kind)
+    monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: Match(2686.8, 2731.3, 0.95))
+    scan(p, fs.__getitem__, duration={"E2.mkv": duration, "E3.mkv": duration}.__getitem__)
+    (c,) = p.episodes["E2.mkv"].cuts
+    assert (c.start, c.end) == pytest.approx((2686.8, expected_end))
+    assert not c.edited
+
+
+def test_ed_not_extended_without_durations(monkeypatch):
+    p, fs = _ed_project()
+    monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: Match(2686.8, 2731.3, 0.95))
+    scan(p, fs.__getitem__)
+    assert p.episodes["E2.mkv"].cuts[0].end == pytest.approx(2731.3)
+
+
+def test_reference_own_ed_cut_is_left_as_marked():
+    p, fs = _ed_project()
+    scan(p, fs.__getitem__, duration=lambda name: 152.0)
+    (c,) = p.episodes["E1.mkv"].cuts
+    assert (c.start, c.end) == (90, 150)
+
+
+def test_make_feature_source_reports_probed_duration(monkeypatch, tmp_path):
+    class Info:
+        duration = 2736.321
+
+    probes = []
+    monkeypatch.setattr(scan_mod, "probe", lambda tools, path: probes.append(path) or Info())
+    monkeypatch.setattr(scan_mod, "episode_features", lambda tools, info, cache: np.zeros((3, 12)))
+
+    class Ep:
+        video = tmp_path / "a.mkv"
+
+    class S:
+        episodes = [Ep()]
+
+    src = make_feature_source("tools", S(), None)
+    src("a.mkv")
+    assert src.duration("a.mkv") == 2736.321
+    assert len(probes) == 1  # one probe serves both
+
+
+# ---- a different version (re-edited OP/ED) is proposed as weak and flagged ----
+def test_variant_match_is_proposed_weak_and_flagged(monkeypatch):
+    p, fs = _ed_project()
+    monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: Match(996.4, 1015.1, 0.64))
+    monkeypatch.setattr(scan_mod, "find_variant", lambda r, e, kind: Match(5419.2, 5478.5, 0.90))
+    scan(p, fs.__getitem__, duration=lambda name: 5482.9)
+    (c,) = p.episodes["E2.mkv"].cuts
+    assert (c.start, c.end) == pytest.approx((5419.2, 5482.9))  # and the ED runs to the end
+    assert confidence_level(c.confidence) == "weak"
+    assert p.episodes["E2.mkv"].flags == ["ED match weak (different version)"]
+
+
+def test_variant_search_only_when_the_full_match_fails(monkeypatch):
+    p, fs = _ed_project()
+    calls = []
+    monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: Match(100, 160, 0.95))
+    monkeypatch.setattr(scan_mod, "find_variant", lambda r, e, kind: calls.append(kind))
+    scan(p, fs.__getitem__)
+    assert calls == []
+
+
+def test_no_variant_either_is_no_match(monkeypatch):
+    p, fs = _ed_project()
+    monkeypatch.setattr(scan_mod, "find_reference", lambda r, e: None)
+    monkeypatch.setattr(scan_mod, "find_variant", lambda r, e, kind: None)
+    scan(p, fs.__getitem__)
+    assert p.episodes["E2.mkv"].cuts == [] and p.episodes["E2.mkv"].flags == ["No ED found"]
+
+
+# ---- a match grows past the reference while it keeps matching the reference episode ----
+def test_proposal_grows_past_a_short_reference():
+    p = project_with(["E1.mkv", "E2.mkv"])
+    fs = {"E1.mkv": ep_feats(90, 1), "E2.mkv": ep_feats(40, 2)}   # the 60 s OP in both
+    p.references.append(Reference("r", "OP", "OP", "E1.mkv", 100, 130))  # 30 s of it
+    scan(p, fs.__getitem__)
+    (c,) = p.episodes["E2.mkv"].cuts
+    assert (c.start, c.end) == pytest.approx((40, 100), abs=0.5)
+    (own,) = p.episodes["E1.mkv"].cuts
+    assert (own.start, own.end) == (100, 130)      # the reference's own cut stays as marked

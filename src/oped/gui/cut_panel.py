@@ -22,6 +22,7 @@ from PySide6.QtWidgets import (
 )
 
 from ..project import Cut, Project, Reference, confidence_level, new_id
+from ..scan import variant_flag
 
 MIN_GAP = 0.05
 ADD_CUT_SECONDS = 60.0
@@ -60,19 +61,25 @@ def format_time(t: float) -> str:
     return f"{m:02d}:{s:02d}.{ms:03d}"
 
 
-def ask_kind(parent, default: tuple[str, str]) -> tuple[str, str] | None:
-    """Small dialog: OP/ED and a label. Returns (kind, label) or None if cancelled."""
+PLAIN_CUT = "Plain cut"  # ask_new_cut's choice for a cut that is not a reference
+
+
+def ask_kind(parent, default: tuple[str, str], title: str = "Mark as reference",
+             plain: bool = False) -> tuple[str, str] | None:
+    """Small dialog: OP/ED (or, with ``plain``, PLAIN_CUT) and a label. Returns
+    (kind, label) or None if cancelled."""
     dlg = QDialog(parent)
-    dlg.setWindowTitle("Mark as reference")
+    dlg.setWindowTitle(title)
     kind = QComboBox()
-    kind.addItems(["OP", "ED"])
+    kind.addItems(["OP", "ED"] + ([PLAIN_CUT] if plain else []))
     kind.setCurrentText(default[0])
     label = QLineEdit(default[1])
     state = {"edited": False}
     label.textEdited.connect(lambda _t: state.update(edited=True))
 
     def kind_changed(k):
-        if not state["edited"]:
+        label.setEnabled(k != PLAIN_CUT)
+        if not state["edited"] and k != PLAIN_CUT:
             n = default[1].rsplit(" ", 1)[-1]
             label.setText(f"{k} {n}")
 
@@ -86,7 +93,15 @@ def ask_kind(parent, default: tuple[str, str]) -> tuple[str, str] | None:
     form.addRow(buttons)
     if dlg.exec() != QDialog.Accepted:
         return None
+    if kind.currentText() == PLAIN_CUT:
+        return PLAIN_CUT, ""
     return kind.currentText(), label.text().strip() or default[1]
+
+
+def ask_new_cut(parent, default: tuple[str, str]) -> tuple[str, str] | None:
+    """What a cut added by hand is: (OP or ED, label) makes it a reference at once,
+    (PLAIN_CUT, "") a plain cut. None if cancelled. Module-level so tests can patch it."""
+    return ask_kind(parent, default, title="Add cut", plain=True)
 
 
 def confirm_delete_reference(parent, label: str, proposed: int, decided: int) -> bool:
@@ -335,10 +350,32 @@ class CutPanel(QWidget):
         end = min(self.duration, start + ADD_CUT_SECONDS)
         if end - start < MIN_GAP:
             return
+        answer = ask_new_cut(self, self._default_kind(start))
+        if answer is None:
+            return
         cuts = self._cuts()
-        cuts.append(Cut(new_id(), start, end, "proposed", None, None))
+        c = Cut(new_id(), start, end, "proposed", None, None)
+        cuts.append(c)
+        if answer[0] != PLAIN_CUT:  # an OP/ED added by hand is the reference for the others
+            self._new_reference(c, *answer)
         self.selected = len(cuts) - 1
         self._mutated()
+
+    def _default_kind(self, start: float) -> tuple[str, str]:
+        """Suggested (kind, label): OP in the first half of the file, ED in the second,
+        numbered after the references of that kind."""
+        assert self.project is not None
+        kind = "OP" if start < self.duration / 2 else "ED"
+        n = sum(1 for r in self.project.references if r.kind == kind) + 1
+        return kind, f"{kind} {n}"
+
+    def _new_reference(self, c: Cut, kind: str, label: str) -> Reference:
+        """A confirmed reference whose own span is ``c``."""
+        assert self.project is not None
+        ref = Reference(new_id(), kind, label, self.file, c.start, c.end, True)
+        self.project.references.append(ref)
+        c.reference_id = ref.id
+        return ref
 
     def delete(self, index: int) -> None:
         cuts = self._cuts()
@@ -367,7 +404,8 @@ class CutPanel(QWidget):
         if not confirm_delete_reference(self, ref.label, len(dropped), len(others) - len(dropped)):
             return False
         gone = {id(c) for c in dropped}
-        stale_flags = {f"No {ref.label} found", f"{ref.label} match weak"}
+        stale_flags = {f"No {ref.label} found", f"{ref.label} match weak",
+                       variant_flag(ref.label)}
         for st in self.project.episodes.values():
             st.cuts[:] = [c for c in st.cuts if id(c) not in gone]
             for c in st.cuts:
@@ -391,12 +429,7 @@ class CutPanel(QWidget):
             return
         refs = self.project.references
         existing = next((r for r in refs if r.id == c.reference_id), None) if c.reference_id else None
-        if existing is not None:
-            default = (existing.kind, existing.label)
-        else:
-            kind = "OP" if c.start < self.duration / 2 else "ED"
-            n = sum(1 for r in refs if r.kind == kind) + 1
-            default = (kind, f"{kind} {n}")
+        default = (existing.kind, existing.label) if existing is not None else self._default_kind(c.start)
         answer = ask_kind(self, default)
         if answer is None:
             return
@@ -406,13 +439,14 @@ class CutPanel(QWidget):
             existing.episode, existing.start, existing.end = self.file, c.start, c.end
             existing.confirmed = True
         else:
-            ref = Reference(new_id(), kind, label, self.file, c.start, c.end, True)
-            refs.append(ref)
-            c.reference_id = ref.id
+            self._new_reference(c, kind, label)
         self._mutated()
 
     def edit_time(self, index: int, edge: str, text: str) -> bool:
-        """Apply typed time; returns False (and flags the field red) on bad input."""
+        """Apply typed time; returns False (and flags the field red) on bad input.
+
+        A start typed past the end (or an end before the start) moves the whole cut,
+        keeping its length within the file, so the edges can be typed in either order."""
         cuts = self._cuts()
         ok = False
         if 0 <= index < len(cuts):
@@ -420,15 +454,20 @@ class CutPanel(QWidget):
             try:
                 t = parse_time(text)
                 if edge == "start":
-                    ok = 0.0 <= t <= c.end - MIN_GAP
+                    ok = 0.0 <= t <= self.duration - MIN_GAP
                 else:
-                    ok = c.start + MIN_GAP <= t <= self.duration
+                    ok = MIN_GAP <= t <= self.duration
             except ValueError:
                 ok = False
             if ok:
+                length = c.end - c.start
                 if edge == "start":
+                    if t > c.end - MIN_GAP:
+                        c.end = min(self.duration, t + length)
                     c.start = t
                 else:
+                    if t < c.start + MIN_GAP:
+                        c.start = max(0.0, t - length)
                     c.end = t
                 self._edited(c)
                 self.selected, self.edge = index, edge
