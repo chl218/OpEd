@@ -1,0 +1,66 @@
+# Play, Stop and Clear folder: design
+
+Status: approved 2026-12-20.
+
+## Intent
+
+After a scan, the user can watch each found opening/ending before approving it, stop
+playback at any time, and clear a season out of the app when done with it or to start over.
+
+The "watch before approving" purpose is our reading of the request, not the user's words.
+
+## Goals
+
+**Play**
+- Every cut row has a Play button. It selects the row and plays that cut from its start to
+  its end, using its current (possibly edited) times.
+- Space still previews the 5 s on each side of the cut.
+- Row Play buttons are disabled during a scan or export, like the rest of the row.
+
+**Stop**
+- A Stop button sits under the video, outside the cut list, so it also works during a scan
+  or export. Esc does the same.
+- It is enabled only while something is playing or waiting for the video to load.
+- The playhead stays where playback stopped, so I and O can set a cut's start or end there.
+- The "Confirm opening/ending" window has its own Stop button, because that window blocks
+  the main one. Closing it, with Scan or Cancel, always stops playback. Today playback
+  carries on if no episode is selected.
+
+**Clear folder**
+- A toolbar button next to Open folder. Enabled when a folder is open and no scan or export
+  is running.
+- It asks first, naming the folder and the number of cuts and of marked openings/endings
+  that will be erased. The default answer is Cancel.
+- On confirmation it stops playback, drops any pending autosave, deletes the saved project,
+  and returns the window to its just-started state (no episodes, cuts, video or folder
+  messages).
+- "Saved project" means both places it can live: `oped-project.json` in the season folder
+  and the per-user copy. Deleting only one would bring the old cuts back from the other.
+- Marked openings/endings are in the same file and are erased too. Reopening the folder
+  starts from nothing.
+- If a file cannot be deleted, the folder stays open, the cuts are saved again, and the
+  banner gives the reason.
+
+## Non-goals and constraints
+
+- Clear never touches videos, subtitles, the `(trimmed)` folder, cached fingerprints (so a
+  new scan stays fast) or backups of corrupt project files.
+- No undo for Clear, no pause/resume, no seek bar.
+- When the built-in player cannot open a video, the app still plays a generated clip of at
+  most 10 s, so Play is cut short for those files. Stop cannot interrupt the clip while it
+  is being generated.
+
+## Approaches
+
+1. **One Stop under the video, Play on each row (chosen).** Stop is always in the same place
+   and works during a scan.
+2. **Each row's Play turns into Stop.** Fewer buttons, but rows are disabled during a scan
+   and rebuilt on every edit, so Stop would be unavailable or lose its state.
+3. **Full transport bar (play/pause/seek).** More than was asked for.
+
+For Clear, the user chose erasing the saved cuts over only closing the folder.
+
+## Left to the builder
+
+Exact wording, how the player reports that it is playing, and test layout. Update the README
+shortcut table and the usage steps.
