@@ -7,7 +7,7 @@ from conftest import raise_
 from oped.gui import main_window
 from oped.gui.main_window import MainWindow
 from oped.media import ToolsMissing
-from oped.project import Cut, EpisodeState, Project
+from oped.project import Cut, EpisodeState, Project, Reference, load_project
 
 
 def test_missing_ffmpeg_shows_banner_not_crash(qtbot, monkeypatch):
@@ -249,3 +249,140 @@ def test_settings_are_ini_files_under_the_redirected_test_dir(qtbot, monkeypatch
     w.set_tool_paths("x/ffmpeg", "x/ffprobe")
     ini = Path(main_window._settings().fileName())
     assert ini.exists() and "x/ffmpeg" in ini.read_text(encoding="utf-8")
+
+
+# ---------------------------------------------------------------- clear folder
+
+@pytest.fixture
+def data_dir(tmp_path, monkeypatch):
+    data = tmp_path / "data"
+    monkeypatch.setattr(main_window.platformdirs, "user_data_dir", lambda *a, **k: str(data))
+    return data
+
+
+def _answer_clear(monkeypatch, answer):
+    asked = []
+    monkeypatch.setattr(main_window, "confirm_clear",
+                        lambda parent, name, counts: asked.append((name, counts)) or answer)
+    return asked
+
+
+def test_clear_folder_erases_cuts_and_resets(qtbot, data_dir, window_with_project, monkeypatch):
+    w, p = window_with_project
+    folder = Path(p.folder)
+    p.references = [Reference("r", "OP", "OP 1", "E1.mkv", 0, 90)]
+    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90), Cut("b", 100, 110)]
+    w._autosave()
+    assert (folder / "oped-project.json").exists()
+    w.mark_dirty()  # an autosave is pending
+    w.player.play_spans([(0, 90)])
+    asked = _answer_clear(monkeypatch, True)
+    w.action_clear.trigger()
+    assert asked == [("Show S1", (2, 1))]
+    assert w.project is None and w.season is None and w.episode_list.count() == 0
+    assert w.cut_panel.project is None and w.player.loaded is None and not w.player.playing
+    assert w.windowTitle() == "OpEd" and w.banner_frame.isHidden()
+    assert not w.action_clear.isEnabled() and not w.action_scan.isEnabled()
+    assert w.action_open.isEnabled()
+    qtbot.wait(main_window.AUTOSAVE_MS + 200)
+    w.close()
+    assert sorted(f.name for f in folder.iterdir()) == ["E1.mkv", "E2.mkv", "E3.mkv"]
+    w.open_folder(folder)
+    assert w.project.references == []
+    assert all(not st.cuts for st in w.project.episodes.values())
+    assert w.action_clear.isEnabled()
+
+
+def test_clear_folder_cancelled_changes_nothing(qtbot, data_dir, window_with_project, monkeypatch):
+    w, p = window_with_project
+    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
+    w._autosave()
+    w.player.play_spans([(0, 90)])
+    asked = _answer_clear(monkeypatch, False)
+    w.action_clear.trigger()
+    assert len(asked) == 1
+    assert w.project is p and w.player.playing and w.episode_list.count() == 3
+    assert load_project(w.season).episodes["E1.mkv"].cuts == p.episodes["E1.mkv"].cuts
+
+
+def test_clear_folder_is_blocked_while_busy_or_empty(qtbot, data_dir, window_with_project, monkeypatch):
+    w, p = window_with_project
+    asked = _answer_clear(monkeypatch, True)
+    w._set_busy("Scanning")
+    enabled = w.action_clear.isEnabled()
+    w.clear_folder()
+    w._set_busy("")  # before asserting: closing a busy window opens a blocking dialog
+    assert not enabled and asked == [] and w.project is p
+    fresh = MainWindow()
+    qtbot.addWidget(fresh)
+    assert not fresh.action_clear.isEnabled()
+    fresh.clear_folder()
+    assert asked == []
+
+
+def test_clear_folder_failure_keeps_the_folder_open(qtbot, data_dir, window_with_project, monkeypatch):
+    w, p = window_with_project
+    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
+    w.mark_dirty()  # not saved yet
+    _answer_clear(monkeypatch, True)
+    monkeypatch.setattr(main_window, "delete_project", raise_(PermissionError(13, "file is locked")))
+    w.action_clear.trigger()
+    assert w.project is p and w.episode_list.count() == 3
+    assert "Could not clear Show S1" in w.banner.text() and "file is locked" in w.banner.text()
+    assert load_project(w.season).episodes["E1.mkv"].cuts == p.episodes["E1.mkv"].cuts
+
+
+def test_clear_folder_on_unreachable_drive_keeps_cuts(qtbot, data_dir, window_with_project, monkeypatch):
+    w, p = window_with_project
+    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
+    w._autosave()
+    folder = Path(p.folder)
+    away = folder.rename(folder.with_name("unplugged"))
+    _answer_clear(monkeypatch, True)
+    w.action_clear.trigger()
+    assert w.project is p and "Could not clear Show S1" in w.banner.text()
+    assert (away / "oped-project.json").exists()
+
+
+def test_clear_folder_with_unreadable_project_passes_no_counts(qtbot, tmp_path, data_dir, monkeypatch):
+    season = tmp_path / "season"
+    season.mkdir()
+    (season / "E1.mkv").write_bytes(b"")
+    (season / "oped-project.json").write_text("{}", encoding="utf-8")
+    monkeypatch.setattr(main_window, "load_project", raise_(PermissionError(13, "file is locked")))
+    w = MainWindow()
+    qtbot.addWidget(w)
+    w.open_folder(season)
+    asked = _answer_clear(monkeypatch, True)
+    w.action_clear.trigger()
+    assert asked == [("season", None)]
+    assert w.season is None and not (season / "oped-project.json").exists()
+
+
+@pytest.mark.parametrize("press,expected", [("Cancel", False), ("Clear folder", True), (None, False)])
+def test_confirm_clear_dialog(qtbot, press, expected):
+    from PySide6.QtCore import QTimer
+    from PySide6.QtWidgets import QApplication
+
+    seen = {}
+
+    def answer():
+        box = QApplication.activeModalWidget()
+        seen["text"], seen["default"] = box.text(), box.defaultButton().text()
+        if press is None:
+            qtbot.keyClick(box, Qt.Key_Escape)
+        else:
+            next(b for b in box.buttons() if b.text() == press).click()
+
+    QTimer.singleShot(0, answer)
+    assert main_window.confirm_clear(None, "Show <b>S1</b>", (1, 1)) is expected
+    assert seen["default"] == "Cancel"
+    assert 'Clear "Show <b>S1</b>"?' in seen["text"]
+    assert "1 saved cut and 1 marked opening/ending." in seen["text"]
+    assert "Your video files are not touched." in seen["text"]
+
+
+def test_clear_text_plural_and_unreadable():
+    assert "24 saved cuts and 2 marked openings/endings." in main_window.clear_text("S", (24, 2))
+    assert "0 saved cuts and 0 marked openings/endings." in main_window.clear_text("S", (0, 0))
+    assert "which could not be read" in main_window.clear_text("S", None)

@@ -36,6 +36,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
 5. Export: pick the episodes. Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
+6. Optional: Clear folder closes the season and erases its saved cuts, decisions and marked openings/endings (after a confirmation; it cannot be undone). Opening the folder again starts from nothing. Videos, subtitles, trimmed copies and cached fingerprints are not touched, so a new scan stays fast. To keep your cuts, just open another folder instead.
 
 ### Keyboard shortcuts
 

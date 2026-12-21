@@ -40,8 +40,8 @@ from ..export import (EpisodeResult, OutputFolderError, existing_outputs, export
                       export_season, output_folder)
 from ..fingerprint import default_cache_dir
 from ..media import Tools, ToolsMissing, find_tools, probe, run
-from ..project import (EpisodeState, Project, Reference, confidence_level, load_project,
-                       local_path, project_path, save_project)
+from ..project import (EpisodeState, Project, Reference, confidence_level, delete_project,
+                       load_project, local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
 from .cut_panel import CutPanel, format_time
 from .episode_list import EpisodeList
@@ -212,6 +212,33 @@ def ask_fallback(parent, file: str, msg: str) -> str:
     return buttons.get(box.clickedButton(), "skip")
 
 
+def clear_text(name: str, counts: tuple[int, int] | None) -> str:
+    """What clearing the folder erases. ``counts`` is (cuts, references), or None when the
+    saved project could not be read."""
+    if counts is None:
+        what = ("This erases the saved cuts and marked openings/endings, which could not "
+                "be read.")
+    else:
+        cuts, refs = counts
+        what = (f"This erases {cuts} saved cut{'' if cuts == 1 else 's'} and {refs} marked "
+                f"{'opening/ending' if refs == 1 else 'openings/endings'}.")
+    return f'Clear "{name}"?\n\n{what} It cannot be undone.\nYour video files are not touched.'
+
+
+def confirm_clear(parent, name: str, counts: tuple[int, int] | None) -> bool:
+    """True to erase the folder's saved project and close it."""
+    box = QMessageBox(parent)
+    box.setWindowTitle("Clear folder")
+    box.setTextFormat(Qt.PlainText)
+    box.setText(clear_text(name, counts))
+    clear = box.addButton("Clear folder", QMessageBox.DestructiveRole)
+    cancel = box.addButton("Cancel", QMessageBox.RejectRole)
+    box.setDefaultButton(cancel)
+    box.setEscapeButton(cancel)
+    box.exec()
+    return box.clickedButton() is clear
+
+
 def confirm_quit_while_busy(parent, task: str) -> bool:
     """True to quit anyway while background work runs, False to keep the window open."""
     box = QMessageBox(parent)
@@ -341,6 +368,9 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
         self.action_open = QAction("Open folder", self)
+        self.action_clear = QAction("Clear folder", self)
+        self.action_clear.setToolTip("Erase this folder's saved cuts and marked "
+                                     "openings/endings, and close it. Videos are not touched.")
         self.action_scan = QAction("Scan", self)
         self.action_approve = QAction("Approve all high", self)
         self.action_approve.setToolTip(
@@ -349,10 +379,12 @@ class MainWindow(QMainWindow):
             "60 s placeholders.")
         self.action_export = QAction("Export", self)
         self.action_open.triggered.connect(self._choose_folder)
+        self.action_clear.triggered.connect(self.clear_folder)
         self.action_scan.triggered.connect(self.start_scan)
         self.action_approve.triggered.connect(self.approve_all_high)
         self.action_export.triggered.connect(self.start_export)
-        for a in (self.action_open, self.action_scan, self.action_approve, self.action_export):
+        for a in (self.action_open, self.action_clear, self.action_scan, self.action_approve,
+                  self.action_export):
             bar.addAction(a)
 
         self._shortcuts: dict[str, object] = {}
@@ -446,6 +478,7 @@ class MainWindow(QMainWindow):
         self.action_export.setEnabled(has_work)
         self.action_approve.setEnabled(has_work)
         self.action_open.setEnabled(not self._busy)
+        self.action_clear.setEnabled(self.season is not None and not self._busy)
 
     # ---- folder / project ----
     def _choose_folder(self) -> None:
@@ -503,6 +536,43 @@ class MainWindow(QMainWindow):
         )
         self.episode_list.refresh(self.project)
         self.setWindowTitle(f"OpEd - {path.name}")
+        self._update_actions()
+        self._update_banner()
+        self.project_changed.emit()
+
+    def clear_folder(self) -> None:
+        """Erase the open folder's saved project (after asking) and close the folder."""
+        if self._busy or self.season is None:
+            return
+        folder = Path(self.season.folder)
+        name = folder.name or str(folder)  # a drive root has no name
+        counts = None
+        if self.project is not None:
+            counts = (sum(len(st.cuts) for st in self.project.episodes.values()),
+                      len(self.project.references))
+        if not confirm_clear(self, name, counts):
+            return
+        self.player.stop()
+        self._save_timer.stop()  # a pending autosave would write the cuts back
+        try:
+            delete_project(folder)
+        except OSError as e:
+            if self.project is not None:
+                self._autosave()
+            self._set_task_notice(f"Could not clear {name}: {e}. The folder stays open.")
+            return
+        self.season = None
+        self.project = None
+        self._feats = None
+        self._notices = []
+        self._episode_notice = ""
+        self._task_notice = ""
+        self.episode_list.clear()
+        self.episode_list.set_sidecars({})
+        self.cut_panel.clear()
+        self.player.unload()
+        self.setWindowTitle("OpEd")
+        self.statusBar().showMessage(f"Cleared {name}.", 10000)
         self._update_actions()
         self._update_banner()
         self.project_changed.emit()
