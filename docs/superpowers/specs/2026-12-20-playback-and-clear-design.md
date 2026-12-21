@@ -108,3 +108,9 @@ Third round, same day:
 - **Padding** around the window's edges and between its sections.
 - **Time bar redrawn:** rounded, see-through coloured cuts with labels over the frames, handles
   on the selected cut, finer time marks, and the marker's time below it.
+Fourth round, same day:
+
+- **Time under the video:** current time and the episode's length, updated during playback.
+- **Select all / Deselect all** in the export window. Export is disabled with nothing ticked.
+- **Smart cut supports AV1.** It refused every AV1 file, and the exact re-encode fallback would
+  have turned 10-bit AV1 into 10-bit H.264. Both now stay AV1 at the source's bit depth.

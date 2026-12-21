@@ -19,6 +19,12 @@ TO_END = float("inf")
 LANDING_SLACK = 0.5  # positions below span start minus this are stale (pre-seek)
 
 
+def clock(t: float, hours: bool) -> str:
+    """Whole seconds passed, as a player shows them: 1:05, or 0:01:05 with ``hours``."""
+    m, s = divmod(int(max(0.0, t)), 60)
+    return f"{m // 60}:{m % 60:02d}:{s:02d}" if hours else f"{m}:{s:02d}"
+
+
 class Player(QWidget):
     error_occurred = Signal(str)
     playing_changed = Signal(bool)
@@ -64,6 +70,11 @@ class Player(QWidget):
         self._update_button()
         controls = QHBoxLayout()
         controls.addWidget(self.play_button)
+        self.time_label = QLabel("")
+        self.time_label.setToolTip("Current time / length of the episode")
+        self.position_changed.connect(self._show_time)
+        controls.addSpacing(8)
+        controls.addWidget(self.time_label)
         controls.addStretch(1)
         self._layout.addLayout(controls)
 
@@ -85,6 +96,7 @@ class Player(QWidget):
         mp.positionChanged.connect(self._on_position)
         mp.errorOccurred.connect(self._on_error)
         mp.mediaStatusChanged.connect(self._on_status)
+        mp.durationChanged.connect(lambda _ms: self._show_time(self.position()))
 
     def _ensure_backend(self) -> bool:
         if self._mp is not None:
@@ -145,6 +157,7 @@ class Player(QWidget):
             self._mp.stop()
             self._mp.setSource(QUrl())
             self._show_video(False)
+        self._show_time(0.0)
         self._reset_preview_state()  # after the clip's file is released
         self._update_button()
 
@@ -174,6 +187,17 @@ class Player(QWidget):
     def toggle_play(self) -> None:
         if not self.stop():
             self.play_from(self.position())
+
+    def _show_time(self, t: float) -> None:
+        if self._path is None:
+            self.time_label.setText("")
+            return
+        # On a generated clip the media player knows only the clip's length.
+        known = self._loaded and not self._source_failed and self._mp is not None
+        length = self._mp.duration() / 1000.0 if known else 0.0
+        hours = max(t, length) >= 3600
+        text = clock(t, hours)
+        self.time_label.setText(f"{text} / {clock(length, hours)}" if length > 0 else text)
 
     def _update_button(self) -> None:
         self.play_button.setText(STOP_TEXT if self._playing else PLAY_TEXT)
@@ -316,6 +340,7 @@ class Player(QWidget):
             return
         if status in (S.LoadedMedia, S.BufferedMedia, S.BufferingMedia, S.StalledMedia):
             self._loaded = True
+            self._show_time(self.position())
             if self._pending:
                 self._pending = False
                 self._start_next()

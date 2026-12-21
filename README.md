@@ -32,7 +32,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - A hit grows past the reference (up to 60 s at each end) while the episode carries the same audio as the reference episode, so marking only part of an OP/ED still finds all of it elsewhere. The reference's own cut stays as you marked it.
    - An ED that ends within 2 minutes of the end of the file runs to the end (what follows is usually black).
    - A re-edited version of the OP/ED (the same music with sections added or removed, often in a pilot) is found piece by piece. It is proposed as weak and flagged "different version", so check it. Music that occurs in only one episode cannot be found; add that cut by hand.
-4. Review: step through episodes and cuts, adjust, approve or reject (shortcuts below). "▶ Play" on a cut's row plays the whole cut and turns into "■ Stop" while it plays; Space previews just the cut's edges. The button under the video plays the episode from the marker, and stops it (as does Esc).
+4. Review: step through episodes and cuts, adjust, approve or reject (shortcuts below). "▶ Play" on a cut's row plays the whole cut and turns into "■ Stop" while it plays; Space previews just the cut's edges. The button under the video plays the episode from the marker, and stops it (as does Esc); next to it are the current time and the episode's length.
    - The time bar shows still frames of the episode, loaded in the background, with the cuts over them: amber is proposed, green approved, red rejected. Each frame is the nearest keyframe, so it can be a few seconds off.
    - The lime marker on the time bar shows where playback is and where Play starts. Click the bar to place it, or drag along free space or the time marks. I/O use it too.
    - Click a cut on the time bar to select it. Drag the selected cut to move it, or one of its ends to adjust that end; the video shows the frame at the edge you drag. The arrow keys fine-tune the end you dragged.
@@ -40,7 +40,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - "Approve all high" approves every proposed cut with high confidence and also every manual cut: the reference's own cut and cuts you added by hand (Ctrl+N), even an untouched 60 s placeholder, so check or delete those first.
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
-5. Export: pick the episodes. Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
+5. Export: pick the episodes (Select all / Deselect all help with a long list). Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
 6. Clear folder closes the season. Your cuts, decisions and references stay saved in `oped-project.json`, so opening the folder again brings them back.
 
 ### Keyboard shortcuts
@@ -76,7 +76,7 @@ Confidence thresholds (`src/oped/project.py`): 0.85 and above is high, 0.65 up t
 
 ## Export
 
-- Smart cut is the default. Only the part of each cut point up to the next keyframe is re-encoded, and everything else is stream-copied. Video and audio are cut separately and muxed with the source's other tracks.
+- Smart cut is the default, for H.264, HEVC and AV1 video (AV1 needs an ffmpeg with `libsvtav1`). Only the part of each cut point up to the next keyframe is re-encoded, and everything else is stream-copied. Video and audio are cut separately and muxed with the source's other tracks.
 - If smart cut fails for a file, OpEd asks you to choose: exact re-encode (slow), fast keyframe cut (may keep about 2 s of the cut region), or skip. It never falls back silently. Sources with open-GOP x264 currently fail smart cut and take this path.
 - Subtitles: text subtitles are clipped at cut edges and retimed. Image subtitles (PGS, VobSub) are kept or dropped whole; the exception is a packet without a duration (PGS "clear" packets, for example), which is moved to the cut edge when it falls inside a cut. External sidecar subtitles next to the video (extensions `.srt`, `.ass`, `.ssa`, `.vtt`, `.sup`) are matched by exact stem (`Show - 01.ass`) or by stem plus `.` (`Show - 01.en.ass`), and each file goes to one episode only: the one with the longest matching stem, so `Show - 01.5.ass` belongs to `Show - 01.5.mkv`, not `Show - 01.mkv`. Sidecars are also taken from a `Subs/` (or `subs/`) folder, either by the same name rule or from `Subs/<episode stem>/`.
 - Chapters: retimed to the output; chapters that start inside a cut are dropped.

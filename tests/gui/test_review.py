@@ -311,6 +311,7 @@ class FakeMP(QObject):
     positionChanged = Signal("qlonglong")
     errorOccurred = Signal(object, str)
     mediaStatusChanged = Signal(object)
+    durationChanged = Signal("qlonglong")
 
     def __init__(self):
         super().__init__()
@@ -1244,3 +1245,39 @@ def test_cut_labels_fit_or_are_left_out(qtbot):
     assert bar.shown_label(0) == "OP 1" and bar.shown_label(1) == ""  # never a lone "…"
     long = bar.shown_label(2)
     assert long.startswith("A la") and long.endswith("…")
+
+
+# ---------------------------------------------------------------- time under the video
+
+def test_player_shows_the_time(qtbot):
+    pl, mp = make_player(qtbot)
+    mp.dur = 1420000
+    pl.seek(0.0)
+    assert pl.time_label.text() == "0:00 / 23:40"
+    pl.play_spans([(60.0, 70.0)])
+    mp.positionChanged.emit(61500)
+    assert pl.time_label.text() == "1:01 / 23:40"
+    mp.dur = 5025000
+    mp.positionChanged.emit(62000)
+    assert pl.time_label.text() == "0:01:02 / 1:23:45"  # same shape on both sides
+    pl.unload()
+    assert pl.time_label.text() == ""
+
+
+def test_player_time_shows_the_length_once_loaded(qtbot):
+    pl, mp = make_player(qtbot, loaded=False)
+    assert pl.time_label.text() == "0:00"
+    mp.dur = 90000
+    mp.emit_status(S.LoadedMedia)
+    assert pl.time_label.text() == "0:00 / 1:30"
+
+
+def test_player_time_in_a_generated_clip_is_episode_time(qtbot, monkeypatch):
+    monkeypatch.setattr(player_mod, "run", fake_run([]))
+    pl, mp = make_player(qtbot)
+    pl.tools = Tools("ffmpeg", "ffprobe")
+    pl._source_failed = True
+    pl.play_spans([(65.0, 70.0)])
+    mp.pos, mp.dur = 2000, 5000  # the clip's own time and length
+    mp.positionChanged.emit(2000)
+    assert pl.time_label.text() == "1:07"

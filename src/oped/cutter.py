@@ -22,6 +22,7 @@ Mode = Literal["smart", "reencode", "keyframe"]
 SMART_ENCODERS: dict[str, tuple[str, list[str]]] = {
     "h264": ("libx264", ["-crf", "14", "-preset", "slow"]),
     "hevc": ("libx265", ["-crf", "16", "-preset", "slow", "-x265-params", "repeat-headers=1:log-level=error"]),
+    "av1": ("libsvtav1", ["-crf", "20", "-preset", "5"]),
 }
 _FALLBACK_ENCODER: tuple[str, list[str]] = ("libx264", ["-crf", "16"])
 

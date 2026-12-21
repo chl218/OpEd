@@ -6,8 +6,8 @@ import pytest
 
 from fixtures import color_switch as _color_switch, dominant_freq, frame_color, make_color_video
 from fixtures import tone_switch as _tone_switch
-from oped.cutter import SmartCutError, concat_list, cut_audio, cut_video, keyframe_intervals, snap_to_frames
-from oped.media import probe
+from oped.cutter import SmartCutError, _stream_field, concat_list, cut_audio, cut_video, keyframe_intervals, snap_to_frames
+from oped.media import probe, run
 
 COLORS = [("red", 10), ("green", 10), ("blue", 10)]   # tones 440 / 880 / 1320
 
@@ -24,6 +24,8 @@ def _has_encoder(name: str) -> bool:
     "libx264",
     pytest.param("libx265", marks=pytest.mark.skipif(
         not _has_encoder("libx265"), reason="ffmpeg lacks libx265")),
+    pytest.param("libsvtav1", marks=pytest.mark.skipif(
+        not _has_encoder("libsvtav1"), reason="ffmpeg lacks libsvtav1")),
 ])
 def test_smart_cut_is_frame_exact_and_in_sync(tools, tmp_path, vcodec):
     src = make_color_video(tools, tmp_path / "it's [x] 01.mkv", COLORS, vcodec=vcodec, audio_codecs=("aac", "flac"))
@@ -112,6 +114,8 @@ def test_off_grid_cuts_keep_audio_in_sync_with_video(tools, tmp_path):
     "libx264",
     pytest.param("libx265", marks=pytest.mark.skipif(
         not _has_encoder("libx265"), reason="ffmpeg lacks libx265")),
+    pytest.param("libsvtav1", marks=pytest.mark.skipif(
+        not _has_encoder("libsvtav1"), reason="ffmpeg lacks libsvtav1")),
 ])
 @pytest.mark.parametrize("ext", ["mkv", "mp4"])
 def test_smart_cut_source_without_bframes(tools, tmp_path, vcodec, ext):
@@ -144,3 +148,17 @@ def test_keyframe_intervals_merge_overlapping_snaps(tools, tmp_path):
     # (6.1, 6.3) snaps to 6..8 and (6.5, 30) starts at 6 again: 6..8 must not be kept twice.
     kf = keyframe_intervals(tools, info, [(0, 5.5), (6.1, 6.3), (6.5, 30)])
     assert kf == [pytest.approx((0, info.duration), abs=0.001)]
+
+
+@pytest.mark.skipif(not _has_encoder("libsvtav1"), reason="ffmpeg lacks libsvtav1")
+@pytest.mark.parametrize("mode", ["smart", "reencode"])
+def test_ten_bit_av1_stays_ten_bit_av1(tools, tmp_path, mode):
+    eight = make_color_video(tools, tmp_path / "8.mkv", COLORS)
+    src = tmp_path / "10.mkv"
+    run([tools.ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(eight), "-c:v", "libsvtav1",
+         "-preset", "10", "-g", "48", "-pix_fmt", "yuv420p10le", "-c:a", "copy", str(src)])
+    v = cut_video(tools, probe(tools, src), [(0, 5), (15, 30)], tmp_path / "v.mkv", mode, tmp_path)
+    assert abs(probe(tools, v).duration - 20) < 0.1
+    assert _stream_field(tools, v, "codec_name") == "av1"
+    assert _stream_field(tools, v, "pix_fmt") == "yuv420p10le"
+    assert frame_color(tools, v, 4.9)[0] > 200 and frame_color(tools, v, 5.06)[1] > 100

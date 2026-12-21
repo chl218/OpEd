@@ -185,12 +185,29 @@ class EpisodePickDialog(QDialog):
             item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
             item.setCheckState(Qt.Checked)
             self.list.addItem(item)
+        self.select_all_button = QPushButton("Select all")
+        self.deselect_all_button = QPushButton("Deselect all")
+        self.select_all_button.clicked.connect(lambda: self._check_all(Qt.Checked))
+        self.deselect_all_button.clicked.connect(lambda: self._check_all(Qt.Unchecked))
+        row = QHBoxLayout()
+        for b in (self.select_all_button, self.deselect_all_button):
+            b.setAutoDefault(False)  # Enter exports
+            row.addWidget(b)
+        row.addStretch(1)
+        col.addLayout(row)
         col.addWidget(self.list, 1)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
-        buttons.button(QDialogButtonBox.Ok).setText("Export")
+        self.export_button = buttons.button(QDialogButtonBox.Ok)
+        self.export_button.setText("Export")
+        self.list.itemChanged.connect(
+            lambda _item: self.export_button.setEnabled(bool(self.selected())))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         col.addWidget(buttons)
+
+    def _check_all(self, state: Qt.CheckState) -> None:
+        for i in range(self.list.count()):
+            self.list.item(i).setCheckState(state)
 
     def selected(self) -> list[str]:
         return [self.list.item(i).text() for i in range(self.list.count())

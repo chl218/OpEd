@@ -280,6 +280,18 @@ def test_episode_pick_dialog_all_checked(qtbot):
     assert dlg.selected() == ["E2.mkv"]
 
 
+def test_episode_pick_dialog_select_and_deselect_all(qtbot):
+    dlg = EpisodePickDialog(None, ["E1.mkv", "E2.mkv", "E3.mkv"])
+    qtbot.addWidget(dlg)
+    assert dlg.export_button.isEnabled()
+    dlg.deselect_all_button.click()
+    assert dlg.selected() == [] and not dlg.export_button.isEnabled()  # nothing to export
+    dlg.list.item(1).setCheckState(Qt.Checked)
+    assert dlg.selected() == ["E2.mkv"] and dlg.export_button.isEnabled()
+    dlg.select_all_button.click()
+    assert dlg.selected() == ["E1.mkv", "E2.mkv", "E3.mkv"]
+
+
 def test_unreviewed_warning_and_only_approved_cuts_exported(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
     p.episodes["E1.mkv"].cuts = [Cut("a", 0, 10, "approved"), Cut("b", 20, 30, "proposed", confidence=0.9)]

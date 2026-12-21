@@ -307,7 +307,7 @@ class Timeline(QWidget):
             p.setPen(QPen(color, width))  # an outline first, to stand out on any frame
             p.drawLine(QPointF(x, 0), QPointF(x, BAR_HEIGHT + 8))
         metrics = p.fontMetrics()
-        text = tick_label(t)
+        text = tick_label(int(t))  # seconds passed, as under the video
         width = metrics.horizontalAdvance(text) + 12
         box = QRectF(min(max(0.0, x - width / 2), max(0.0, w - width)), BAR_HEIGHT + 8,
                      width, metrics.height() + 2)
