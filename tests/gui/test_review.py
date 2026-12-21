@@ -1427,3 +1427,76 @@ def test_zooming_in_asks_for_the_frames_in_view(qtbot):
         for t in bar.missing_frames():
             bar.add_frame(t, _solid("blue"))
     assert bar.frame_count() <= MAX_FRAMES + 24
+
+# ---------------------------------------------------------------- marker over a cut
+
+@pytest.mark.parametrize("press,y", [
+    (250, 40),  # on the line
+    (254, 40),  # near it
+    (257, 5),   # the tick at its top is wider
+])
+def test_marker_wins_over_the_selected_cut(qtbot, press, y):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(250.0)
+    _mouse(bar, QEvent.MouseMove, press, held=False, y=y)
+    assert bar.cursor().shape() == Qt.SplitHCursor
+    _mouse(bar, QEvent.MouseButtonPress, press, y=y)
+    assert bar.marker == 250.0  # does not jump to the pointer
+    _mouse(bar, QEvent.MouseMove, press + 60, y=y)
+    assert bar.marker == pytest.approx(310)
+    _mouse(bar, QEvent.MouseMove, press + 1, y=y)  # and back again
+    _mouse(bar, QEvent.MouseButtonRelease, press + 1, y=y)
+    assert bar.marker == pytest.approx(251)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == (200, 300)
+
+
+def test_beside_the_marker_the_cut_is_dragged(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(250.0)
+    _mouse(bar, QEvent.MouseMove, 257, held=False, y=40)  # below the tick
+    assert bar.cursor().shape() == Qt.OpenHandCursor
+    _drag(bar, 257, 307, y=40)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == pytest.approx((250, 350))
+
+
+@pytest.mark.parametrize("marker,press,expected", [
+    (200, 208, (250, 300)),  # Play leaves the marker on the start
+    (200, 192, (250, 300)),
+    (300, 292, (200, 350)),
+    (300, 308, (200, 350)),
+])
+def test_an_end_under_the_marker_can_still_be_dragged(qtbot, marker, press, expected):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(float(marker))
+    _drag(bar, press, press + 50, y=40)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == pytest.approx(expected)
+
+
+def test_marker_wins_over_a_cut_that_is_not_selected(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300), Cut("b", 600, 700)])
+    pn.player.position_changed.emit(650.0)
+    _drag(bar, 650, 680, y=40)
+    assert bar.marker == pytest.approx(680) and pn.selected == 0
+
+
+def test_marker_out_of_view_is_not_grabbed(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(199.0)
+    bar.set_view(200, 300)  # the marker would be at x = -10
+    _drag(bar, 0, 100, y=5)
+    assert p.episodes["E1.mkv"].cuts[0].start == pytest.approx(210)
+
+
+def test_marker_has_a_tick_and_lights_up_under_the_mouse(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(250.0)
+    lime = QColor("lime")
+    assert _pixel(bar, 253, 2) == lime and _pixel(bar, 253, 40) != lime
+    plain = _pixel(bar, 251.5, 40)
+    _mouse(bar, QEvent.MouseMove, 250, held=False, y=40)
+    assert _pixel(bar, 251.5, 40) == lime != plain
+    QApplication.sendEvent(bar, QEvent(QEvent.Leave))
+    assert _pixel(bar, 251.5, 40) == plain

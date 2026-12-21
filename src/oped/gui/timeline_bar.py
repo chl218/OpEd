@@ -4,7 +4,7 @@ from __future__ import annotations
 import math
 
 from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
-from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
+from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap, QPolygonF
 from PySide6.QtWidgets import QWidget
 
 from ..project import Cut
@@ -15,6 +15,8 @@ RADIUS = 8
 GRIPS_MIN_PX = 24  # a narrower cut has no room for its handles
 LABEL_PAD = 8
 GRAB_PX = 6  # how close to a cut's end the mouse grabs that end
+MARKER_GRAB_PX = 5  # how close to the marker's line the mouse grabs it
+TICK_WIDTH, TICK_HEIGHT = 12, 11  # the marker's handle, at the top of its line
 DRAG_THRESHOLD = 3  # px; less is an unsteady click, not a drag
 TICK_MIN_PX = 60
 TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
@@ -97,6 +99,8 @@ class Timeline(QWidget):
         # What a press grabbed: a part of the selected cut, "marker", or "click" (another cut)
         self._part: str | None = None
         self._press_x = 0.0
+        self._grab = 0.0  # px from the press to the marker, so grabbing does not move it
+        self._mouse: QPointF | None = None  # where the mouse hovers
         self._dragging = False  # the press moved past DRAG_THRESHOLD
 
     def set_data(self, duration: float, cuts: list[Cut], selected: int,
@@ -177,16 +181,36 @@ class Timeline(QWidget):
     def _span_px(self, c: Cut) -> tuple[float, float]:
         return self._x(c.start), self._x(c.end)
 
+    def _on_marker(self, pos: QPointF) -> bool:
+        """Whether ``pos`` is on the marker, which goes before any cut under it."""
+        if self.marker is None or self.duration <= 0 or not self._start <= self.marker <= self._end:
+            return False
+        reach = TICK_WIDTH / 2 + 2 if pos.y() <= TICK_HEIGHT else MARKER_GRAB_PX
+        return abs(pos.x() - self._x(self.marker)) <= reach
+
+    def _marker_lit(self) -> bool:
+        if self._part is not None:
+            return self._part == "marker"
+        return self._mouse is not None and self._on_marker(self._mouse)
+
+    def _end_reach(self, x: float) -> float:
+        """How far from the end of a cut at ``x`` the mouse grabs it: further when the marker
+        covers it, as after playing the cut."""
+        if self.marker is not None and abs(self._x(self.marker) - x) <= GRAB_PX + MARKER_GRAB_PX:
+            return GRAB_PX + 2 * MARKER_GRAB_PX
+        return GRAB_PX
+
     def _part_at(self, x: float) -> str | None:
-        """The part of the selected cut under ``x``. The ends reach GRAB_PX outside the cut
-        and at most a quarter of its width inside, so a narrow cut can still be moved."""
+        """The part of the selected cut under ``x``. The ends reach outside the cut and at
+        most a quarter of its width inside, so a narrow cut can still be moved."""
         if self.duration <= 0 or not 0 <= self.selected < len(self.cuts):
             return None
         x0, x1 = self._span_px(self.cuts[self.selected])
-        inside = min(GRAB_PX, (x1 - x0) / 4)
-        if x0 - GRAB_PX <= x <= x0 + inside:
+        quarter = (x1 - x0) / 4
+        reach0, reach1 = self._end_reach(x0), self._end_reach(x1)
+        if x0 - reach0 <= x <= x0 + min(reach0, quarter):
             return "start"
-        if x1 - inside <= x <= x1 + GRAB_PX:
+        if x1 - min(reach1, quarter) <= x <= x1 + reach1:
             return "end"
         return "move" if x0 < x < x1 else None
 
@@ -203,8 +227,12 @@ class Timeline(QWidget):
         if event.button() != Qt.LeftButton:
             return
         x = event.position().x()
-        self._press_x, self._dragging = x, False
+        self._press_x, self._dragging, self._grab = x, False, 0.0
         if self.duration <= 0:
+            return
+        if self._on_marker(event.position()):
+            self._part, self._grab = "marker", self._x(self.marker) - x
+            self.update()
             return
         self._part = self._part_at(x) if event.position().y() < BAR_HEIGHT else "marker"
         if self._part is None:
@@ -219,21 +247,31 @@ class Timeline(QWidget):
         x = event.position().x()
         if self._part is not None and not event.buttons() & Qt.LeftButton:
             self._finish_drag()  # the release went elsewhere, e.g. to a dialog
+        lit = self._marker_lit()
+        self._mouse = event.position()
+        if self._marker_lit() != lit:
+            self.update()
         if self._part is None:
             part = self._part_at(x) if event.position().y() < BAR_HEIGHT else None
-            self.setCursor(Qt.ArrowCursor if part is None else
+            self.setCursor(Qt.SplitHCursor if self._marker_lit() else
+                           Qt.ArrowCursor if part is None else
                            Qt.OpenHandCursor if part == "move" else Qt.SizeHorCursor)
             return
         if not self._dragging and abs(x - self._press_x) < DRAG_THRESHOLD:
             return
-        if self._part == "marker":
-            self.marker_moved.emit(self._time_at(x))
-            return
         self._dragging = True
+        if self._part == "marker":
+            self.marker_moved.emit(self._time_at(x + self._grab))
+            return
         if self._part == "click":
             return  # only the selected cut can be dragged
         self.dragged.emit(
             self._part, (x - self._press_x) / self.width() * (self._end - self._start))
+
+    def leaveEvent(self, event) -> None:
+        self._mouse = None
+        self.update()
+        super().leaveEvent(event)
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -253,6 +291,7 @@ class Timeline(QWidget):
     def cancel_drag(self) -> None:
         """Forget the press: further moves do nothing until the next one."""
         self._part, self._dragging = None, False
+        self.update()  # the marker may no longer be held
 
     # ---- frames ----
     def add_frame(self, t: float, image: QImage) -> None:
@@ -440,9 +479,17 @@ class Timeline(QWidget):
     def _paint_marker(self, p: QPainter, t: float) -> None:
         w = self.width()
         x = min(max(1.0, self._x(t)), w - 1)
-        for color, width in ((QColor(0, 0, 0, 170), 4), (MARKER_COLOR, 2)):
-            p.setPen(QPen(color, width))  # an outline first, to stand out on any frame
+        line = 4 if self._marker_lit() else 2
+        tick = QPolygonF([QPointF(x - TICK_WIDTH / 2, 0), QPointF(x + TICK_WIDTH / 2, 0),
+                          QPointF(x + TICK_WIDTH / 2, TICK_HEIGHT / 2), QPointF(x, TICK_HEIGHT),
+                          QPointF(x - TICK_WIDTH / 2, TICK_HEIGHT / 2)])
+        # an outline first, to stand out on any frame
+        for color, extra in ((QColor(0, 0, 0, 170), 2), (MARKER_COLOR, 0)):
+            p.setPen(QPen(color, line + extra))
             p.drawLine(QPointF(x, 0), QPointF(x, BAR_HEIGHT + 8))
+            p.setPen(QPen(color, extra) if extra else Qt.NoPen)
+            p.setBrush(color)
+            p.drawPolygon(tick)
         metrics = p.fontMetrics()
         text = tick_label(int(t))  # seconds passed, as under the video
         if self._end - self._start < 120:

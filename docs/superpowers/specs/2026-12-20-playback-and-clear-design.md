@@ -122,3 +122,8 @@ Fifth round, 2026-12-21:
   user moved it away. Selecting a cut that is out of view brings it in.
 - **Zoom to cut** shows the selected cut with a fifth of its length, at least 5 s, on each side.
 - **Full timeline** shows the whole episode.
+Sixth round, 2026-12-21:
+
+- **The marker goes before a cut under it.** Within 5 px of its line, or on the small tick at
+  its top, the mouse lights it up and grabs it, also over the selected cut. Grabbing does not
+  move it. An end of the cut that the marker covers can be grabbed further out on both sides.
