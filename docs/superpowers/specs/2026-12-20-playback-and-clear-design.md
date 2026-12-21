@@ -144,3 +144,11 @@ Eighth round, 2026-12-21:
   3 dB below its loudest point, but there only while the picture is black. At most 15 s, never
   inwards. A scan does this for every cut it proposes, the reference's own included (the
   reference keeps the span of the music); "Fill silence" does it for the selected cut.
+Ninth round, 2026-12-21 (replaces the eighth's rule):
+
+- **Cuts go to the edge of the black** (`gaps.py`), both ends of openings and endings, whatever
+  the sound does there. Black means blank (99.9 % of the picture): with the 97 % that allows for
+  credits, a starfield with the episode's title on it counted as black too. Only the start of an
+  ending is followed back over credits on black, to the first blank picture before them. Without
+  black within 1.5 s the silence decides as before; the rule for fades is gone.
+- The button is now called "Extend to black".

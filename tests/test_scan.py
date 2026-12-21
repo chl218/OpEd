@@ -375,12 +375,12 @@ def test_scan_limited_to_some_files_leaves_the_others_alone():
     assert [c.id for c in p.episodes["E3.mkv"].cuts] == ["old"]
     assert "E3.mkv" not in fetched and seen == [("E2.mkv", 1.0)]
 
-def test_scan_fills_the_silence_around_what_it_proposes():
+def test_scan_fills_the_gaps_around_what_it_proposes():
     p, fs = _three()
     asked = []
 
-    def fill(name, start, end):
-        asked.append(name)
+    def fill(name, start, end, kind):
+        asked.append((name, kind))
         return start - 4, end + 1
 
     scan(p, fs.__getitem__, fill=fill)
@@ -389,19 +389,19 @@ def test_scan_fills_the_silence_around_what_it_proposes():
     assert (found.start, found.end) == pytest.approx((36, 101), abs=0.5)
     (ref,) = p.references
     assert (ref.start, ref.end) == (90, 150)  # still just the music, which is what is searched for
-    assert asked == ["E1.mkv", "E2.mkv"]
+    assert asked == [("E1.mkv", "OP"), ("E2.mkv", "OP")]
 
 
 def test_scan_fill_leaves_the_users_cuts_alone():
     p, fs = _three()
     p.episodes["E1.mkv"].cuts = [Cut("own", 90, 150, "proposed", "r", edited=True)]
     p.episodes["E2.mkv"].cuts = [Cut("yes", 40, 100, "approved", "r", 0.9)]
-    scan(p, fs.__getitem__, fill=lambda name, start, end: (start - 4, end + 1))
+    scan(p, fs.__getitem__, fill=lambda name, start, end, kind: (start - 4, end + 1))
     assert [(c.id, c.start, c.end) for n in ("E1.mkv", "E2.mkv") for c in p.episodes[n].cuts] == [
         ("own", 90, 150), ("yes", 40, 100)]
 
 
-def test_scan_keeps_the_match_when_the_silence_cannot_be_read():
+def test_scan_keeps_the_match_when_the_gaps_cannot_be_read():
     p, fs = _three()
 
     def broken(*a):

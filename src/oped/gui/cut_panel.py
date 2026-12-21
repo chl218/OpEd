@@ -172,7 +172,7 @@ class TimeEdit(QLineEdit):
 
 class CutPanel(QWidget):
     changed = Signal()
-    fill_requested = Signal()  # extend the selected cut over the silence around it
+    fill_requested = Signal()  # extend the selected cut to the edge of the black around it
 
     def __init__(self, player, parent=None):
         super().__init__(parent)
@@ -195,10 +195,11 @@ class CutPanel(QWidget):
 
         self.add_button = QPushButton("+ Add cut")
         self.ref_button = QPushButton("Mark as reference")
-        self.fill_button = QPushButton("Fill silence")
+        self.fill_button = QPushButton("Extend to black")
         self.fill_button.setToolTip(
-            "Extend both ends of the selected cut over the silence next to them, and over a\n"
-            "sound that fades out or in while the picture is black. Scanning does this too.")
+            "Move both ends of the selected cut outwards to where the picture goes black before\n"
+            "it and comes back after it, or over the silence if it does not go black.\n"
+            "Scanning does this too.")
         self.fill_button.clicked.connect(self.fill_requested)
         self.add_button.clicked.connect(self.add_cut)
         self.ref_button.clicked.connect(self.mark_reference)
@@ -502,6 +503,13 @@ class CutPanel(QWidget):
         kind = "OP" if start < self.duration / 2 else "ED"
         n = sum(1 for r in self.project.references if r.kind == kind) + 1
         return kind, f"{kind} {n}"
+
+    def selected_kind(self) -> str:
+        """"OP" or "ED": the selected cut's reference's, else going by where the cut is."""
+        c = self._current()
+        assert self.project is not None and c is not None
+        ref = next((r for r in self.project.references if r.id == c.reference_id), None)
+        return ref.kind if ref is not None else self._default_kind(c.start)[0]
 
     def _new_reference(self, c: Cut, kind: str, label: str) -> Reference:
         """A confirmed reference whose own span is ``c``."""
