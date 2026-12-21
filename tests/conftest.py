@@ -23,6 +23,7 @@ class FakePlayer:
         self.loaded = None
         self.spans = None
         self.seeks = []
+        self.playing = False
 
     def position(self) -> float:
         return self._pos
@@ -33,9 +34,19 @@ class FakePlayer:
 
     def play_spans(self, spans) -> None:
         self.spans = list(spans)
+        self.playing = True
 
     def load(self, path) -> None:
         self.loaded = path
+        self.playing = False
+
+    def stop(self) -> bool:
+        was, self.playing = self.playing, False
+        return was
+
+    def unload(self) -> None:
+        self.loaded = None
+        self.playing = False
 
 
 def raise_(exc):

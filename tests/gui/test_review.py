@@ -613,6 +613,18 @@ def test_clicking_a_time_selects_row_and_keeps_shortcuts(qtbot, tmp_path, monkey
     assert cuts[1].status == "rejected" and cuts[0].status == "proposed"
 
 
+def test_escape_stops_even_while_busy_and_open_folder_stops(qtbot, window_with_project, tmp_path):
+    w, _ = window_with_project
+    w.player.play_spans([(1, 2)])
+    w._set_busy("Scanning")
+    ran = w.trigger_shortcut("Esc")
+    w._set_busy("")  # before asserting: closing a busy window opens a blocking dialog
+    assert ran and not w.player.playing
+    w.player.play_spans([(1, 2)])
+    w.open_folder(tmp_path / "Show S1")
+    assert not w.player.playing
+
+
 def test_mark_reference_twice_updates_not_duplicates(qtbot, monkeypatch):
     p, fp, panel = make_panel(qtbot, [Cut("c", 154.0, 225.0)])
     panel.select(0)

@@ -32,18 +32,19 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - A hit grows past the reference (up to 60 s at each end) while the episode carries the same audio as the reference episode, so marking only part of an OP/ED still finds all of it elsewhere. The reference's own cut stays as you marked it.
    - An ED that ends within 2 minutes of the end of the file runs to the end (what follows is usually black).
    - A re-edited version of the OP/ED (the same music with sections added or removed, often in a pilot) is found piece by piece. It is proposed as weak and flagged "different version", so check it. Music that occurs in only one episode cannot be found; add that cut by hand.
-4. Review: step through episodes and cuts, preview the edges, adjust, approve or reject (shortcuts below). "Approve all high" approves every proposed cut with high confidence and also every manual cut: the reference's own cut and cuts you added by hand (Ctrl+N), even an untouched 60 s placeholder, so check or delete those first.
+4. Review: step through episodes and cuts, adjust, approve or reject (shortcuts below). "▶ Play" on a cut's row plays the whole cut; Space previews just its edges. "■ Stop" under the video (or Esc) stops playback and leaves the playhead there, so I/O can use it. "Approve all high" approves every proposed cut with high confidence and also every manual cut: the reference's own cut and cuts you added by hand (Ctrl+N), even an untouched 60 s placeholder, so check or delete those first.
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
 5. Export: pick the episodes. Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
 
 ### Keyboard shortcuts
 
-These match the bindings in `src/oped/gui/main_window.py`. They are ignored while a text field is being edited. While a scan or export runs, only Space, Tab, Up, Down, PageUp and PageDown work.
+These match the bindings in `src/oped/gui/main_window.py`. They are ignored while a text field is being edited. While a scan or export runs, only Space, Esc, Tab, Up, Down, PageUp and PageDown work.
 
 | Key | Action |
 | --- | --- |
 | Space | Play the current edge preview |
+| Esc | Stop playback |
 | A | Approve the selected cut |
 | X | Reject the selected cut |
 | Tab | Switch between the start and end edge |
@@ -100,6 +101,6 @@ The full suite takes about 4.5 minutes and needs ffmpeg and ffprobe on PATH; med
 - Image subtitles (PGS, VobSub) are kept or dropped whole, not clipped (packets without a duration snap to the cut edge).
 - One reference match per episode per reference.
 - No cancel button for a running scan or export. Closing the window asks for confirmation and then cancels cooperatively.
-- Edge previews need a working Qt Multimedia backend. If playback fails, OpEd falls back to short ffmpeg-generated clips.
+- Playback needs a working Qt Multimedia backend. If the built-in player cannot open a file, OpEd plays an ffmpeg-generated clip instead, at most 10 s long, so "▶ Play" is cut short for that file.
 - Open-GOP x264 sources fail smart cut and need the re-encode or keyframe choice.
 - The high/weak thresholds (0.85 / 0.65) have not been tuned on a real season.

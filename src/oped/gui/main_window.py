@@ -54,7 +54,7 @@ NO_CANDIDATES_MESSAGE = ("No repeating opening/ending found — mark one by hand
                          "episode, Ctrl+N and choose OP or ED, then Scan.")
 OVERWRITE_LIST_MAX = 10
 # Shortcuts that only navigate or play; everything else edits cuts and is blocked while busy.
-_SAFE_WHILE_BUSY = {"Space", "Tab", "Up", "Down", "PageUp", "PageDown"}
+_SAFE_WHILE_BUSY = {"Space", "Esc", "Tab", "Up", "Down", "PageUp", "PageDown"}
 FALLBACK_CHOICES = (
     ("reencode", "Exact re-encode (slow)"),
     ("keyframe", "Fast keyframe cut (may keep ~2 s)"),
@@ -81,11 +81,15 @@ class CandidateRow:
 
 
 class CandidatesDialog(QDialog):
-    """Lists reference candidates; the checked ones become confirmed references."""
+    """Lists reference candidates; the checked ones become confirmed references.
+
+    ``stop`` stops a preview and returns whether one was playing. The dialog is modal, so
+    the player's own Stop button cannot be reached while it is open."""
 
     def __init__(self, parent, candidates: list[tuple[Reference, int]],
-                 play: Callable[[Reference], None]):
+                 play: Callable[[Reference], None], stop: Callable[[], bool]):
         super().__init__(parent)
+        self._stop = stop
         self.setWindowTitle("Confirm opening/ending")
         col = QVBoxLayout(self)
         col.addWidget(QLabel("These pieces repeat across episodes. Tick the ones to cut "
@@ -114,7 +118,20 @@ class CandidatesDialog(QDialog):
         buttons.button(QDialogButtonBox.Ok).setText("Scan")
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
-        col.addWidget(buttons)
+        self.stop_button = QPushButton("■ Stop")
+        self.stop_button.setAutoDefault(False)
+        self.stop_button.clicked.connect(lambda: self._stop())
+        bottom = QHBoxLayout()
+        bottom.addWidget(self.stop_button)
+        bottom.addWidget(buttons, 1)
+        col.addLayout(bottom)
+
+    def keyPressEvent(self, event) -> None:
+        """Escape first stops a playing preview; only with nothing playing does it cancel."""
+        if event.key() == Qt.Key_Escape and self._stop():
+            event.accept()
+            return
+        super().keyPressEvent(event)
 
     def chosen(self) -> list[Reference]:
         """Copies of the checked candidates, confirmed and labelled (inputs untouched)."""
@@ -124,9 +141,10 @@ class CandidatesDialog(QDialog):
 
 
 def confirm_candidates(parent, candidates: list[tuple[Reference, int]],
-                       play: Callable[[Reference], None]) -> list[Reference] | None:
+                       play: Callable[[Reference], None],
+                       stop: Callable[[], bool]) -> list[Reference] | None:
     """The confirmed references, or None if the user cancelled."""
-    dlg = CandidatesDialog(parent, candidates, play)
+    dlg = CandidatesDialog(parent, candidates, play, stop)
     return dlg.chosen() if dlg.exec() == QDialog.Accepted else None
 
 
@@ -438,6 +456,7 @@ class MainWindow(QMainWindow):
     def open_folder(self, path: Path) -> None:
         if self._busy:
             return
+        self.player.stop()
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._autosave()
@@ -597,6 +616,7 @@ class MainWindow(QMainWindow):
         cp = self.cut_panel
         table = {
             "Space": cp.play_edge,
+            "Esc": self.player.stop,
             "A": cp.approve,
             "X": cp.reject,
             "Tab": cp.toggle_edge,
@@ -736,7 +756,8 @@ class MainWindow(QMainWindow):
             self._set_task_notice(NO_CANDIDATES_MESSAGE)
             return
         self._played_candidate = False
-        chosen = confirm_candidates(self, list(candidates), self._play_candidate)
+        chosen = confirm_candidates(self, list(candidates), self._play_candidate, self.player.stop)
+        self.player.stop()
         if self._played_candidate:
             self._restore_player()
         if not chosen:
