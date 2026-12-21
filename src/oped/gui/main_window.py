@@ -43,7 +43,7 @@ from ..media import Tools, ToolsMissing, find_tools, probe, run
 from ..project import (EpisodeState, Project, Reference, confidence_level, delete_project,
                        load_project, local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
-from .cut_panel import CutPanel, format_time
+from .cut_panel import PLAY_TEXT, STOP_TEXT, CutPanel, format_time
 from .episode_list import EpisodeList
 from .player import Player
 from .workers import Worker
@@ -84,12 +84,15 @@ class CandidatesDialog(QDialog):
     """Lists reference candidates; the checked ones become confirmed references.
 
     ``stop`` stops a preview and returns whether one was playing. The dialog is modal, so
-    the player's own Stop button cannot be reached while it is open."""
+    the player's own Stop button cannot be reached while it is open. ``playing_changed`` is
+    the player's signal; it turns a row's Stop back into Play when playback ends."""
 
     def __init__(self, parent, candidates: list[tuple[Reference, int]],
-                 play: Callable[[Reference], None], stop: Callable[[], bool]):
+                 play: Callable[[Reference], None], stop: Callable[[], bool], playing_changed):
         super().__init__(parent)
-        self._stop = stop
+        self._play, self._stop = play, stop
+        self._playing: CandidateRow | None = None
+        playing_changed.connect(self._on_playing_changed)
         self.setWindowTitle("Confirm opening/ending")
         col = QVBoxLayout(self)
         col.addWidget(QLabel("These pieces repeat across episodes. Tick the ones to cut "
@@ -105,9 +108,9 @@ class CandidatesDialog(QDialog):
             check = QCheckBox()
             check.setChecked(True)
             label = QLineEdit(default)
-            play_button = QPushButton("Play")
-            play_button.clicked.connect(lambda _checked=False, r=ref: play(r))
+            play_button = QPushButton(PLAY_TEXT)
             row = CandidateRow(ref, support, check, label, play_button, default)
+            play_button.clicked.connect(lambda _checked=False, r=row: self._toggle_play(r))
             self.rows.append(row)
             for c, wdg in enumerate((check, QLabel(ref.kind), QLabel(ref.episode),
                                      QLabel(f"{format_time(ref.start)}–{format_time(ref.end)}"),
@@ -126,9 +129,26 @@ class CandidatesDialog(QDialog):
         bottom.addWidget(buttons, 1)
         col.addLayout(bottom)
 
+    def _toggle_play(self, row: CandidateRow) -> None:
+        if row is self._playing:
+            self._stop()
+            return
+        self._play(row.ref)
+        self._show_playing(row)
+
+    def _on_playing_changed(self, on: bool) -> None:
+        if not on:
+            self._show_playing(None)
+
+    def _show_playing(self, playing: CandidateRow | None) -> None:
+        self._playing = playing
+        for row in self.rows:
+            row.play.setText(STOP_TEXT if row is playing else PLAY_TEXT)
+
     def keyPressEvent(self, event) -> None:
-        """Escape first stops a playing preview; only with nothing playing does it cancel."""
-        if event.key() == Qt.Key_Escape and self._stop():
+        """Escape first stops a playing preview; only a new press with nothing playing
+        cancels (a key held down repeats)."""
+        if event.key() == Qt.Key_Escape and (event.isAutoRepeat() or self._stop()):
             event.accept()
             return
         super().keyPressEvent(event)
@@ -142,9 +162,9 @@ class CandidatesDialog(QDialog):
 
 def confirm_candidates(parent, candidates: list[tuple[Reference, int]],
                        play: Callable[[Reference], None],
-                       stop: Callable[[], bool]) -> list[Reference] | None:
+                       stop: Callable[[], bool], playing_changed) -> list[Reference] | None:
     """The confirmed references, or None if the user cancelled."""
-    dlg = CandidatesDialog(parent, candidates, play, stop)
+    dlg = CandidatesDialog(parent, candidates, play, stop, playing_changed)
     return dlg.chosen() if dlg.exec() == QDialog.Accepted else None
 
 
@@ -733,8 +753,8 @@ class MainWindow(QMainWindow):
     # ---- background work ----
     # Threading model: a worker never sees the live Project. Scan and export run on a
     # deep copy taken on the GUI thread; scan results are copied back on the GUI thread
-    # when the worker finishes. While a worker runs the window is "busy": Open/Scan/
-    # Approve/Export are disabled, the cut panel is disabled and editing shortcuts are
+    # when the worker finishes. While a worker runs the window is "busy": Open/Clear/
+    # Scan/Approve/Export are disabled, the cut panel is disabled and editing shortcuts are
     # ignored, so the live project cannot change under the copy and the copy-back loses
     # no edits. Navigation (episode list, playback) keeps working.
     def _ready(self) -> bool:
@@ -826,7 +846,8 @@ class MainWindow(QMainWindow):
             self._set_task_notice(NO_CANDIDATES_MESSAGE)
             return
         self._played_candidate = False
-        chosen = confirm_candidates(self, list(candidates), self._play_candidate, self.player.stop)
+        chosen = confirm_candidates(self, list(candidates), self._play_candidate, self.player.stop,
+                                    self.player.playing_changed)
         self.player.stop()
         if self._played_candidate:
             self._restore_player()

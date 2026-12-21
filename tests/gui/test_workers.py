@@ -3,10 +3,11 @@ import threading
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt, QThreadPool
-from PySide6.QtWidgets import QDialog
+from PySide6.QtCore import QEvent, Qt, QThreadPool
+from PySide6.QtGui import QKeyEvent
+from PySide6.QtWidgets import QApplication, QDialog
 
-from conftest import FakePlayer, raise_
+from conftest import FakePlayer, FakeSignal, raise_
 from fixtures import episode, episode_with
 from oped.export import EpisodeResult, output_folder
 from oped.fingerprint import features_from_pcm
@@ -93,7 +94,7 @@ def test_scan_end_to_end_confirms_references_and_proposes_cuts(qtbot, window_wit
     fake_source(monkeypatch, lambda name: ed_feats(*REPEATING[name]))
     offered = []
 
-    def confirm(parent, candidates, play, stop):
+    def confirm(parent, candidates, play, stop, playing_changed):
         offered.extend(candidates)
         op = next(ref for ref, _support in candidates if ref.kind == "OP")
         play(op)
@@ -145,7 +146,7 @@ def test_no_candidates_shows_message(qtbot, window_with_project, monkeypatch):
 def test_unchecked_or_cancelled_candidates_add_nothing(qtbot, window_with_project, monkeypatch, answer):
     w, p = window_with_project
     fake_source(monkeypatch, lambda name: ed_feats(*REPEATING[name]))
-    monkeypatch.setattr(main_window, "confirm_candidates", lambda parent, c, play, stop: answer)
+    monkeypatch.setattr(main_window, "confirm_candidates", lambda parent, c, play, stop, playing_changed: answer)
     w.start_scan()
     qtbot.waitUntil(lambda: idle(w), timeout=20000)
     assert p.references == []
@@ -197,7 +198,7 @@ def test_candidates_dialog_defaults_play_and_choice(qtbot):
     cands = [(Reference("a", "OP", "OP?", "E1.mkv", 30, 90, confirmed=False), 3),
              (Reference("b", "ED", "ED?", "E2.mkv", 300, 390, confirmed=False), 2),
              (Reference("c", "OP", "OP?", "E3.mkv", 10, 70, confirmed=False), 2)]
-    dlg = CandidatesDialog(None, cands, played.append, lambda: False)
+    dlg = CandidatesDialog(None, cands, played.append, lambda: False, FakeSignal())
     qtbot.addWidget(dlg)
     assert [row.label.text() for row in dlg.rows] == ["OP 1", "ED 1", "OP 2"]
     assert all(row.check.isChecked() for row in dlg.rows)
@@ -220,7 +221,7 @@ def test_candidates_dialog_stop_and_escape(qtbot):
         return was
 
     ref = Reference("a", "OP", "OP?", "E1.mkv", 30, 90)
-    dlg = CandidatesDialog(None, [(ref, 3)], lambda r: None, stop)
+    dlg = CandidatesDialog(None, [(ref, 3)], lambda r: None, stop, FakeSignal())
     qtbot.addWidget(dlg)
     dlg.show()
     qtbot.mouseClick(dlg.stop_button, Qt.LeftButton)
@@ -228,8 +229,34 @@ def test_candidates_dialog_stop_and_escape(qtbot):
     state["playing"] = True
     qtbot.keyClick(dlg, Qt.Key_Escape)  # stops the preview only
     assert dlg.isVisible() and not state["playing"]
+    repeat = QKeyEvent(QEvent.KeyPress, Qt.Key_Escape, Qt.NoModifier, "", True)
+    QApplication.sendEvent(dlg, repeat)  # the same press held down must not cancel
+    assert dlg.isVisible()
     qtbot.keyClick(dlg, Qt.Key_Escape)  # nothing playing: cancels
     assert not dlg.isVisible() and dlg.result() == QDialog.Rejected
+
+
+def test_candidates_dialog_play_buttons_toggle(qtbot):
+    pl = FakePlayer()
+    refs = [Reference("a", "OP", "OP?", "E1.mkv", 30, 90), Reference("b", "ED", "ED?", "E1.mkv", 300, 390)]
+    dlg = CandidatesDialog(None, [(r, 3) for r in refs], lambda r: pl.play_spans([(r.start, r.end)]),
+                           pl.stop, pl.playing_changed)
+    qtbot.addWidget(dlg)
+    first, second = (row.play for row in dlg.rows)
+
+    def texts():
+        return first.text(), second.text()
+
+    assert texts() == ("▶ Play", "▶ Play")
+    first.click()
+    assert texts() == ("■ Stop", "▶ Play")
+    second.click()  # switching goes straight to the other one
+    assert texts() == ("▶ Play", "■ Stop") and pl.spans == [(300, 390)]
+    second.click()
+    assert texts() == ("▶ Play", "▶ Play") and not pl.playing
+    first.click()
+    pl.stop()  # ended by itself, by Esc or by the Stop button
+    assert texts() == ("▶ Play", "▶ Play")
 
 
 @pytest.mark.parametrize("answer", [None, []])
@@ -238,7 +265,7 @@ def test_closing_the_candidates_window_stops_playback(qtbot, window_with_project
     assert w.episode_list.currentItem() is None  # nothing to restore into the player
     ref = Reference("a", "OP", "OP?", "E1.mkv", 30, 90)
     monkeypatch.setattr(main_window, "confirm_candidates",
-                        lambda parent, c, play, stop: play(ref) or answer)
+                        lambda parent, c, play, stop, playing_changed: play(ref) or answer)
     w._on_candidates([(ref, 3)])
     assert w.player.spans == [(30, 90)] and w.player.playing is False
 

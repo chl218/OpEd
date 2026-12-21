@@ -1,13 +1,14 @@
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import Qt
+from PySide6.QtCore import QEvent, QPointF, Qt
+from PySide6.QtGui import QMouseEvent
 from PySide6.QtTest import QTest
-from PySide6.QtWidgets import QPushButton
+from PySide6.QtWidgets import QApplication, QPushButton
 
 from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
-from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time
+from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time, tick_label, tick_times
 from oped.gui.main_window import MainWindow
 from oped.media import MediaInfo
 from oped.project import Cut, EpisodeState, Project
@@ -824,3 +825,160 @@ def test_real_add_cut_dialog(qtbot, choice, expected):
     assert cut_panel.ask_new_cut(None, ("OP", "OP 1")) == expected
     assert seen["title"] == "Add cut" and seen["items"] == ["OP", "ED", "Plain cut"]
     assert seen["label_enabled"] is (choice != "Plain cut")
+
+
+# ---------------------------------------------------------------- Play/Stop on a row
+
+def _play_texts(pn):
+    return [b.text() for b in pn._play_buttons]
+
+
+def test_row_play_button_toggles_to_stop_and_back(qtbot):
+    _p, fp, pn = make_panel(qtbot, [Cut("a", 10, 100), Cut("b", 1300, 1390)])
+    pn._play_buttons[1].click()
+    assert _play_texts(pn) == ["▶ Play", "■ Stop"] and fp.playing
+    pn._play_buttons[1].click()
+    assert _play_texts(pn) == ["▶ Play", "▶ Play"] and not fp.playing
+    pn._play_buttons[0].click()
+    pn._play_buttons[1].click()  # another row's Play takes over
+    assert _play_texts(pn) == ["▶ Play", "■ Stop"] and fp.spans == [(1300, 1390)]
+    fp.stop()  # ended by itself, by Esc or by the Stop button
+    assert _play_texts(pn) == ["▶ Play", "▶ Play"]
+    pn.play_edge()  # Space on the selected cut
+    assert _play_texts(pn) == ["▶ Play", "■ Stop"]
+    pn.nudge(0.1)  # rebuilding the rows keeps the state
+    assert _play_texts(pn) == ["▶ Play", "■ Stop"]
+
+
+def test_playback_ending_does_not_drop_a_time_being_typed(qtbot):
+    _p, fp, pn = make_panel(qtbot, [Cut("a", 10, 100)])
+    pn.play_cut(0)
+    field = pn.time_edit_widget(0, "start")
+    field.begin_edit()
+    field.setText("00:1")
+    fp.stop()
+    assert pn.time_edit_widget(0, "start") is field and field.text() == "00:1"
+
+
+# ---------------------------------------------------------------- time bar
+
+def test_tick_times_fit_the_width():
+    assert tick_times(1400, 720) == [120.0 * i for i in range(12)]
+    assert tick_times(1400, 1500) == [60.0 * i for i in range(24)]
+    assert tick_times(20, 720) == [2.0 * i for i in range(11)]
+    for duration, width in ((1400, 300), (7200, 900), (36000 * 4, 200), (3, 2000)):
+        t = tick_times(duration, width)
+        assert t[0] == 0 and t[-1] <= duration
+        assert len(t) < 2 or (t[1] - t[0]) / duration * width >= 60
+    assert tick_times(0, 720) == [] and tick_times(1400, 0) == []
+
+
+def test_tick_label():
+    assert [tick_label(t) for t in (0, 5, 90, 600, 3600, 5430)] == [
+        "0:00", "0:05", "1:30", "10:00", "1:00:00", "1:30:30"]
+
+
+def _bar(qtbot, cuts, selected=0, duration=1000):
+    """A panel whose time bar is exactly 1000 px wide, so 1 px is 1 s."""
+    p, fp, pn = make_panel(qtbot, cuts, duration=duration)
+    pn.select(selected)
+    pn.timeline.setFixedWidth(1000)
+    pn.resize(1100, 500)
+    pn.show()
+    return p, pn, pn.timeline
+
+
+def _mouse(w, kind, x, held=True):
+    pos = QPointF(x, 10)
+    button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
+    buttons = Qt.LeftButton if held and kind != QEvent.MouseButtonRelease else Qt.NoButton
+    QApplication.sendEvent(w, QMouseEvent(kind, pos, w.mapToGlobal(pos), button, buttons, Qt.NoModifier))
+
+
+def _drag(w, x0, x1, release=True):
+    _mouse(w, QEvent.MouseButtonPress, x0)
+    _mouse(w, QEvent.MouseMove, (x0 + x1) / 2)
+    _mouse(w, QEvent.MouseMove, x1)
+    if release:
+        _mouse(w, QEvent.MouseButtonRelease, x1)
+
+
+@pytest.mark.parametrize("x0,x1,expected", [
+    (250, 300, (250, 350)),    # middle: moves, keeping its length
+    (250, -900, (0, 100)),     # ... never before the start of the file
+    (250, 5000, (900, 1000)),  # ... or past its end
+    (201, 151, (150, 300)),    # start edge
+    (201, 900, (299.95, 300)), # ... never past the end edge
+    (299, 349, (200, 350)),    # end edge
+    (299, 5000, (200, 1000)),
+    (299, 10, (200, 200.05)),
+    (303, 353, (200, 350)),    # just outside still grabs the edge
+])
+def test_dragging_the_selected_cut(qtbot, x0, x1, expected):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300, "approved")])
+    changes = []
+    pn.changed.connect(lambda: changes.append(1))
+    _drag(bar, x0, x1)
+    (c,) = p.episodes["E1.mkv"].cuts
+    assert (c.start, c.end) == pytest.approx(expected)
+    assert c.edited and c.status == "approved" and changes == [1]
+    assert pn.time_edit_widget(0, "start").text() == format_time(c.start)
+    assert pn.time_edit_widget(0, "end").text() == format_time(c.end)
+
+
+def test_times_follow_while_dragging(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 299, 349, release=False)
+    assert pn.time_edit_widget(0, "end").text() == format_time(350)
+    _mouse(bar, QEvent.MouseButtonRelease, 349)
+    assert pn.edge == "end"  # the arrow keys now fine-tune the edge just dragged
+
+
+def test_click_selects_and_does_not_move(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300), Cut("b", 600, 700)])
+    changes = []
+    pn.changed.connect(lambda: changes.append(1))
+    _drag(bar, 650, 652)  # an unsteady click on the other cut
+    assert pn.selected == 1
+    _drag(bar, 650, 652)  # and on the selected one
+    _drag(bar, 450, 500)  # empty space
+    assert pn.selected == 1 and changes == []
+    assert [(c.start, c.end, c.edited) for c in p.episodes["E1.mkv"].cuts] == [
+        (200, 300, False), (600, 700, False)]
+
+
+def test_drag_without_the_button_held_ends(qtbot):
+    """A release that never arrives (a dialog took it) must not glue the cut to the mouse."""
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 250, 300, release=False)
+    _mouse(bar, QEvent.MouseMove, 700, held=False)
+    _mouse(bar, QEvent.MouseMove, 800, held=False)
+    (c,) = p.episodes["E1.mkv"].cuts
+    assert (c.start, c.end) == (250, 350)
+
+
+def test_changing_episode_mid_drag_keeps_what_was_dragged(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    p.episodes["E2.mkv"] = EpisodeState("E2.mkv", [Cut("z", 200, 300)])
+    changes = []
+    pn.changed.connect(lambda: changes.append(1))
+    _drag(bar, 250, 300, release=False)
+    pn.set_episode(p, "E2.mkv", 1000, 24.0)
+    _mouse(bar, QEvent.MouseMove, 700)
+    _mouse(bar, QEvent.MouseButtonRelease, 700)
+    assert [(c.start, c.end) for c in p.episodes["E1.mkv"].cuts] == [(250, 350)]
+    assert [(c.start, c.end) for c in p.episodes["E2.mkv"].cuts] == [(200, 300)] and changes == [1]
+
+
+def test_dragging_a_reference_own_cut_moves_the_reference(qtbot):
+    p, pn = _with_reference(qtbot)
+    ref = p.references[0]
+    pn.select(next(i for i, c in enumerate(pn._cuts()) if c.reference_id == ref.id))
+    c = pn._current()
+    pn.timeline.setFixedWidth(1000)
+    pn.resize(1100, 500)
+    pn.show()
+    middle = (c.start + c.end) / 2 / pn.duration * 1000
+    before = c.start
+    _drag(pn.timeline, middle, middle + 20)
+    assert c.start != before and (ref.start, ref.end) == (c.start, c.end)

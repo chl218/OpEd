@@ -15,6 +15,20 @@ def tools():
         pytest.skip(str(e))
 
 
+class FakeSignal:
+    """The connect/emit part of a Qt signal."""
+
+    def __init__(self):
+        self._slots = []
+
+    def connect(self, slot) -> None:
+        self._slots.append(slot)
+
+    def emit(self, *args) -> None:
+        for slot in list(self._slots):
+            slot(*args)
+
+
 class FakePlayer:
     """Stand-in for oped.gui.player.Player (no QtMultimedia needed)."""
 
@@ -24,6 +38,7 @@ class FakePlayer:
         self.spans = None
         self.seeks = []
         self.playing = False
+        self.playing_changed = FakeSignal()
 
     def position(self) -> float:
         return self._pos
@@ -34,19 +49,28 @@ class FakePlayer:
 
     def play_spans(self, spans) -> None:
         self.spans = list(spans)
-        self.playing = True
+        self._set_playing(True)
 
     def load(self, path) -> None:
         self.loaded = path
-        self.playing = False
+        self._set_playing(False)
 
     def stop(self) -> bool:
-        was, self.playing = self.playing, False
+        was = self.playing
+        self._set_playing(False)
         return was
 
     def unload(self) -> None:
         self.loaded = None
-        self.playing = False
+        self._set_playing(False)
+
+    def is_playing(self) -> bool:
+        return self.playing
+
+    def _set_playing(self, on: bool) -> None:
+        if on != self.playing:
+            self.playing = on
+            self.playing_changed.emit(on)
 
 
 def raise_(exc):
