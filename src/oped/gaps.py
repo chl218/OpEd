@@ -7,7 +7,8 @@ outwards to there. Where the picture does not go black, the silence next to the 
 "Black" is two different things here. *Blank* is a picture with nothing on it. *Dark* also
 allows a little that is bright, such as credits; but stars or a title on black look the same.
 So only blank counts, except that an ending is followed back over its credits (dark) to the
-first blank picture before them.
+first blank picture before them. A scene fading in or out still shows a few bright dots in
+the blank picture's outermost frames; those frames are left to the scene.
 """
 from __future__ import annotations
 
@@ -27,7 +28,7 @@ MIN_SILENCE = 0.15    # s; shorter is a gap between two notes
 SEARCH = 1.5          # s outside the end of a cut within which a gap must begin
 INSIDE = 1.0          # s; the search begins this far inside the cut, whose ends may be a bit off
 REACH = 15.0          # s; the furthest an end moves
-BLANK, DARK = 0.999, 0.97  # share of the picture that must be black
+BLANK, DARK, CLEAN = 0.999, 0.97, 1.0  # share of the picture that must be black
 _FLOOR = 1e-6         # -120 dB
 
 
@@ -71,14 +72,22 @@ def _black(tools: Tools, info: MediaInfo, start: float, end: float) -> tuple[lis
     err = run([
         tools.ffmpeg, "-v", "info", "-nostdin", "-nostats", "-copyts", "-ss", f"{start:.3f}",
         "-to", f"{end:.3f}", "-i", str(info.path), "-map", "0:v:0",
-        "-vf", ",".join(f"blackdetect=d=0.1:pix_th=0.05:pic_th={share}" for share in (BLANK, DARK)),
+        "-vf", ",".join(f"blackdetect=d=0.1:pix_th=0.05:pic_th={share}"
+                         for share in (BLANK, DARK, CLEAN)),
         "-f", "null", "-",
     ]).stderr.decode("utf-8", "replace")
-    spans: tuple[list[Span], list[Span]] = ([], [])
+    spans: tuple[list[Span], ...] = ([], [], [])
     for which, a, b in re.findall(
             r"blackdetect_(\d)\b.*?black_start:([\d.]+) black_end:([\d.]+)", err):
         spans[int(which)].append((float(a), float(b)))
-    return spans
+    blank, dark, clean = spans
+    return [_trimmed(s, clean) for s in blank], dark
+
+
+def _trimmed(span: Span, clean: list[Span]) -> Span:
+    """``span`` from its first to its last clean black picture, if it has any."""
+    inside = [(a, b) for a, b in clean if a < span[1] and b > span[0]]
+    return (max(span[0], inside[0][0]), min(span[1], inside[-1][1])) if inside else span
 
 
 def fill_gap(tools: Tools, info: MediaInfo, start: float, end: float,

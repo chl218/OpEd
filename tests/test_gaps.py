@@ -80,6 +80,21 @@ def test_both_ends_go_to_the_edge_of_the_black(tools, tmp_path, kind, sound):
     assert fill_gap(tools, info, 25.0, 51.0, kind) == pytest.approx((25, 51), abs=0.05)  # there already
 
 
+def test_the_first_and_last_dots_of_a_fade_are_not_black(tools, tmp_path):
+    """A scene that fades in or out from black shows as a few bright dots for some frames."""
+    dots = "black,drawbox=x=80:y=40:w=4:h=2:color=white:t=fill"  # 0.06 % of the picture
+    pictures = [("green", 19.75), (dots, 0.25), ("black", 1), ("red", 20), ("black", 1), (dots, 0.25), ("blue", 17.75)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 21.0, 41.0, "OP") == pytest.approx((20, 42), abs=0.03)
+    assert fill_gap(tools, info, 21.0, 41.0, "ED") == pytest.approx((20, 42), abs=0.03)
+
+
+def test_black_that_is_never_quite_clean_still_counts(tools, tmp_path):
+    dots = "black,drawbox=x=80:y=40:w=4:h=2:color=white:t=fill"
+    info = _media(tools, tmp_path / "a.mkv", [("green", 20), (dots, 1), ("red", 20), (dots, 1), ("blue", 18)], LOUD_60)
+    assert fill_gap(tools, info, 21.0, 41.0, "OP") == pytest.approx((20, 42), abs=0.03)
+
+
 def test_an_ending_begins_before_the_first_credits_on_black(tools, tmp_path):
     pictures = [("green", 20), ("black", 2), (TEXT, 3), ("black", 1), (TEXT, 24), ("green", 10)]
     info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)

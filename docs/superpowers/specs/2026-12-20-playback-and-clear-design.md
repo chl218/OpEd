@@ -151,4 +151,5 @@ Ninth round, 2026-12-21 (replaces the eighth's rule):
   credits, a starfield with the episode's title on it counted as black too. Only the start of an
   ending is followed back over credits on black, to the first blank picture before them. Without
   black within 1.5 s the silence decides as before; the rule for fades is gone.
-- The button is now called "Extend to black".
+- The button is now called "Extend to black".- Frames at the edge of the black in which the neighbouring scene already shows as a few bright
+  dots (up to 3 in the sample openings) stay with that scene.
