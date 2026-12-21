@@ -1,4 +1,5 @@
 import json
+import threading
 from pathlib import Path
 
 from PySide6.QtCore import Qt, QThreadPool
@@ -33,8 +34,9 @@ def test_open_folder_lists_and_autosaves(qtbot, tmp_path):
     w.project.episodes["E1.mkv"].flags.append("No OP 1 found")
     w.mark_dirty()
     qtbot.waitUntil(lambda: (tmp_path / "oped-project.json").exists(), timeout=2000)
-    w.episode_list.refresh(w.project)
-    assert "No OP 1 found" in w.episode_list.item(0).text()
+    assert w.status_list.lines("E2.mkv") == ["Not scanned"]
+    w._refresh_list()
+    assert w.status_list.lines("E1.mkv") == ["⚠ No OP 1 found"]
 
 
 def test_empty_folder_and_corrupt_project_do_not_crash(qtbot, tmp_path):
@@ -66,10 +68,12 @@ def test_badges_and_sidecar_tooltip(qtbot, tmp_path):
     p.episodes["E2.mkv"].cuts = [Cut("c", 0, 90, "proposed", "r1", 0.7)]
     p.episodes["E3.mkv"].scanned = True
     w.episode_list.refresh(p)
-    assert "✓ OP" in w.episode_list.item(0).text() and "✓ ED" in w.episode_list.item(0).text()
+    w._refresh_list()
+    assert w.status_list.lines("E1.mkv") == ["✓ OP approved", "✓ ED approved"]
     assert "E1.ass" in w.episode_list.item(0).toolTip()
-    assert "●" in w.episode_list.item(1).text()
-    assert "copied unchanged" in w.episode_list.item(2).text()
+    assert w.status_list.lines("E2.mkv") == ["● 1 cut to review"]
+    assert "copied unchanged" in w.status_list.lines("E3.mkv")[0]
+    assert [w.episode_list.item(i).text() for i in range(3)] == ["E1.mkv", "E2.mkv", "E3.mkv"]
 
 
 def test_choose_ffmpeg_retries_and_enables(qtbot, monkeypatch, tmp_path):
@@ -444,7 +448,8 @@ def test_sections_have_titles(qtbot):
 
     w = MainWindow()  # the real player: only a widget gets a section
     qtbot.addWidget(w)
-    assert sorted(s.title() for s in w.findChildren(Section)) == ["Cuts", "Episodes", "Timeline", "Video"]
+    assert sorted(s.title() for s in w.findChildren(Section)) == [
+        "Cuts", "Episodes", "Status", "Timeline", "Video"]
 
 
 @pytest.mark.parametrize("action,expected", [("action_scan", None), ("action_scan_selected", ["E3.mkv"])])
@@ -482,3 +487,71 @@ def test_scan_selected_without_a_reference_looks_in_all_open_episodes(qtbot, tmp
     window.action_scan_selected.trigger()
     qtbot.waitUntil(lambda: bool(seen) and not window._busy, timeout=5000)
     assert searched == ["E1.mkv", "E2.mkv", "E3.mkv", "E4.mkv"] and seen == [["E2.mkv"]]
+
+
+# ---------------------------------------------------------------- status panel, frames
+
+def test_clicking_a_status_selects_the_episode(tmp_path, window, monkeypatch):
+    season = _saved_season(tmp_path)
+    monkeypatch.setattr(main_window, "probe", raise_(OSError("not a video")))
+    window.open_files([season / "E1.mkv", season / "E3.mkv"])
+    tree = window.status_list
+    assert [tree.topLevelItem(i).text(0) for i in range(tree.topLevelItemCount())] == ["E1.mkv", "E3.mkv"]
+    tree.itemClicked.emit(tree.topLevelItem(1).child(0), 0)  # the comment, not only the name
+    assert window.episode_list.currentItem().data(Qt.UserRole) == "E3.mkv"
+    window.episode_list.setCurrentRow(0)
+    assert tree.currentItem().text(0) == "E1.mkv"
+    window.approve_all_high()
+    assert tree.lines("E1.mkv") == ["✓ OP approved"] and tree.currentItem().text(0) == "E1.mkv"
+    window.action_clear.trigger()
+    assert tree.topLevelItemCount() == 0
+
+
+def test_frames_of_the_selected_episode_reach_the_time_bar(qtbot, tmp_path, window, monkeypatch):
+    from PySide6.QtGui import QImage
+
+    from oped.gui import thumb_loader
+    from oped.media import MediaInfo
+
+    season = _saved_season(tmp_path)
+    monkeypatch.setattr(main_window, "probe", lambda t, p: MediaInfo(p, 100.0, "mkv", (), (), 24.0))
+    img = QImage(160, 90, QImage.Format_RGB32)
+    img.fill(0)
+    calls = []
+    gate = threading.Event()
+
+    def fake(tools, path, t):
+        calls.append(path.name)
+        if path.name == "E1.mkv":
+            gate.wait(5)
+        if path.name == "E3.mkv":
+            raise OSError("cannot read")
+        return _png(img)
+
+    monkeypatch.setattr(thumb_loader, "thumbnail", fake)
+    window.open_folder(season)
+    bar = window.cut_panel.timeline
+    window.episode_list.setCurrentRow(0)
+    window.episode_list.setCurrentRow(1)  # E1's frames must not land on E2's bar
+    gate.set()
+    qtbot.waitUntil(lambda: bar.frame_count() == thumb_loader.THUMB_COUNT, timeout=5000)
+    QThreadPool.globalInstance().waitForDone(5000)
+    assert calls.count("E1.mkv") <= 1 and calls.count("E2.mkv") == thumb_loader.THUMB_COUNT
+    window.episode_list.setCurrentRow(2)  # unreadable: gives up quietly
+    assert bar.frame_count() == 0
+    QThreadPool.globalInstance().waitForDone(5000)
+    qtbot.wait(20)
+    assert calls.count("E3.mkv") == 3 and window.banner_frame.isHidden()
+    window.episode_list.setCurrentRow(1)  # seen before: at once, without ffmpeg
+    assert bar.frame_count() == thumb_loader.THUMB_COUNT
+    assert calls.count("E2.mkv") == thumb_loader.THUMB_COUNT
+
+
+def _png(img):
+    from PySide6.QtCore import QBuffer, QByteArray
+
+    data = QByteArray()
+    buf = QBuffer(data)
+    buf.open(QBuffer.WriteOnly)
+    img.save(buf, "PNG")
+    return bytes(data)

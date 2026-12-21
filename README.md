@@ -33,6 +33,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - An ED that ends within 2 minutes of the end of the file runs to the end (what follows is usually black).
    - A re-edited version of the OP/ED (the same music with sections added or removed, often in a pilot) is found piece by piece. It is proposed as weak and flagged "different version", so check it. Music that occurs in only one episode cannot be found; add that cut by hand.
 4. Review: step through episodes and cuts, adjust, approve or reject (shortcuts below). "▶ Play" on a cut's row plays the whole cut and turns into "■ Stop" while it plays; Space previews just the cut's edges. The button under the video plays the episode from the marker, and stops it (as does Esc).
+   - The time bar shows still frames of the episode, loaded in the background, with the cuts over them: amber is proposed, green approved, red rejected. Each frame is the nearest keyframe, so it can be a few seconds off.
    - The lime marker on the time bar shows where playback is and where Play starts. Click the bar to place it, or drag along free space or the time marks. I/O use it too.
    - Click a cut on the time bar to select it. Drag the selected cut to move it, or one of its ends to adjust that end; the video shows the frame at the edge you drag. The arrow keys fine-tune the end you dragged.
    - Changed times count at once: they are what is shown, saved with the project and exported. "Reset" on the row goes back to the times before your changes; "Save" keeps the new times, and Reset then goes back to those.
@@ -61,12 +62,15 @@ These match the bindings in `src/oped/gui/main_window.py`. They are ignored whil
 | I / O | Set the selected cut's start / end to the playhead |
 | Ctrl+N | Add a new cut |
 
-### Status badges (episode list)
+### Status panel
 
-- `✓ <kind>`: has an approved cut (the reference's kind, for example OP or ED).
+Below the episode list; click a comment to go to that episode.
+
+- `✓ <kind> approved`: has an approved cut (the reference's kind, for example OP or ED).
 - `⚠ <text>`: scan flag, such as `No <label> found` or `<label> match weak`.
-- `copied unchanged`: scanned, and no cut is approved, so export copies the file as is.
-- `●`: at least one proposed cut is still waiting for review.
+- `● <n> cuts to review`: proposed cuts still waiting for a decision.
+- `Nothing approved: copied unchanged`: scanned, and no cut is approved, so export copies the file as is.
+- `Not scanned`: no scan yet, and no cuts.
 
 Confidence thresholds (`src/oped/project.py`): 0.85 and above is high, 0.65 up to 0.85 is weak (flagged), below 0.65 is treated as not found.
 

@@ -98,3 +98,13 @@ Second round, same day:
 - **One Open button** with Folder and Files, as no system dialog picks both.
 - **Scan all** scans every listed episode; **Scan selected** only the highlighted one. With no
   reference yet, both first look for one in all listed episodes.
+Third round, same day:
+
+- **Frames on the time bar:** 24 stills per episode, loaded in the background, spread over the
+  whole episode first. They are keyframes, so a few seconds off at most GOP lengths. The last 12
+  episodes are kept in memory. A file that cannot be read just shows no frames.
+- **Status panel** below the episode list has the status comments; the list shows only names.
+  Clicking a comment selects the episode.
+- **Padding** around the window's edges and between its sections.
+- **Time bar redrawn:** rounded, see-through coloured cuts with labels over the frames, handles
+  on the selected cut, finer time marks, and the marker's time below it.

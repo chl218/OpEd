@@ -3,13 +3,14 @@ from pathlib import Path
 
 import pytest
 from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QMouseEvent
+from PySide6.QtGui import QColor, QImage, QMouseEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
-from oped.gui.cut_panel import BAR_HEIGHT, CutPanel, edge_plan, format_time, parse_time, tick_label, tick_times
+from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time
+from oped.gui.timeline_bar import BAR_HEIGHT, Timeline, tick_label, tick_times
 from oped.gui.main_window import MainWindow
 from oped.media import MediaInfo
 from oped.project import Cut, EpisodeState, Project
@@ -1175,3 +1176,71 @@ def test_reset_is_still_possible_after_reopening(qtbot):
     pn._reset_buttons[0].click()
     c = again.episodes["E1.mkv"].cuts[0]
     assert (c.start, c.end, c.edited) == (200, 300, False)
+
+
+# ---------------------------------------------------------------- frames on the time bar
+
+def _solid(color):
+    img = QImage(160, 90, QImage.Format_RGB32)
+    img.fill(QColor(color))
+    return img
+
+
+def _pixel(bar, x, y=BAR_HEIGHT // 2):
+    shot = bar.grab()
+    r = shot.devicePixelRatio()
+    return shot.toImage().pixelColor(int(x * r), int(y * r))
+
+
+def test_time_bar_shows_the_frames_under_the_cuts(qtbot):
+    bar = Timeline()
+    qtbot.addWidget(bar)
+    bar.resize(1000, bar.height())
+    bar.set_data(1000, [Cut("a", 600, 800)], 0, ["OP 1"])
+    empty = _pixel(bar, 100)
+    bar.add_frame(125.0, _solid("red"))
+    bar.add_frame(875.0, _solid("blue"))
+    assert _pixel(bar, 100) == QColor("red") and _pixel(bar, 900) == QColor("blue")
+    assert _pixel(bar, 500) == empty  # its frame is not loaded yet: no wrong picture
+    bar.add_frame(625.0, _solid("blue"))
+    tinted = _pixel(bar, 640)
+    assert tinted != QColor("blue") and tinted.blue() > 60  # the cut lets the frame show
+    bar.clear_frames()
+    assert _pixel(bar, 100) == empty
+
+
+def test_panel_clear_drops_the_frames_but_a_refresh_keeps_them(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    bar.add_frame(50.0, _solid("red"))
+    pn.set_episode(p, "E1.mkv", 1000, 24.0)  # what a finished scan does
+    assert bar.frame_count() == 1
+    pn.clear()
+    assert bar.frame_count() == 0
+
+
+def test_time_bar_paints_every_state(qtbot):
+    bar = Timeline()
+    qtbot.addWidget(bar)
+    bar.resize(700, bar.height())
+    bar.grab()  # nothing loaded
+    cuts = [Cut("a", 0, 0.1), Cut("b", 10, 90, "approved"), Cut("c", 80, 120, "rejected")]
+    bar.set_data(100, cuts, 1, ["Cut 1", "OP 1", "A label much longer than its cut"])
+    for t in (0.0, 50.0, 100.0):
+        bar.set_marker(t)
+        bar.grab()
+    bar.resize(1, bar.height())
+    bar.grab()
+
+def test_cut_labels_fit_or_are_left_out(qtbot):
+    """A 90 s OP in a 24 min episode is only some 56 px wide on a normal window."""
+    bar = Timeline()
+    qtbot.addWidget(bar)
+    bar.resize(888, bar.height())
+    text_width = bar.fontMetrics().horizontalAdvance("OP 1")
+    px = 1420 / 888  # seconds per pixel
+    cuts = [Cut("a", 90, 90 + (text_width + 30) * px), Cut("b", 700, 700 + 20 * px),
+            Cut("c", 900, 900 + 100 * px)]
+    bar.set_data(1420, cuts, 0, ["OP 1", "Cut 2", "A label much longer than its cut"])
+    assert bar.shown_label(0) == "OP 1" and bar.shown_label(1) == ""  # never a lone "…"
+    long = bar.shown_label(2)
+    assert long.startswith("A la") and long.endswith("…")

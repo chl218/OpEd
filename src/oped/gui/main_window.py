@@ -47,9 +47,10 @@ from ..project import (EpisodeState, Project, Reference, confidence_level, load_
                        local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
 from .cut_panel import CutPanel, format_time
-from .episode_list import EpisodeList
+from .episode_list import EpisodeList, StatusList
 from .player import PLAY_TEXT, STOP_TEXT, Player
 from .section import Section
+from .thumb_loader import ThumbLoader
 from .workers import Worker
 
 AUTOSAVE_MS = 500
@@ -341,25 +342,37 @@ class MainWindow(QMainWindow):
         self.episode_list = EpisodeList()
         self.episode_list.currentItemChanged.connect(self._on_current_changed)
         self.episode_selected.connect(self._on_episode_selected)
+        self.status_list = StatusList()
+        self.status_list.episode_clicked.connect(self._select_episode)
         self.player = player if player is not None else Player()
         if hasattr(self.player, "error_occurred"):
             self.player.error_occurred.connect(self._on_player_error)
         self.cut_panel = CutPanel(player=self.player)
         self.cut_panel.changed.connect(self._on_cuts_changed)
+        self.thumbs = ThumbLoader(self)
+        self.thumbs.frame_ready.connect(self.cut_panel.timeline.add_frame)
         right = QWidget()
         right_col = QVBoxLayout(right)
         right_col.setContentsMargins(0, 0, 0, 0)
+        right_col.setSpacing(12)
         if isinstance(self.player, QWidget):
             right_col.addWidget(Section("Video", self.player), 2)
         right_col.addWidget(self.cut_panel, 3)
+        left = QSplitter(Qt.Vertical)
+        left.setHandleWidth(12)
+        left.addWidget(Section("Episodes", self.episode_list))
+        left.addWidget(Section("Status", self.status_list))
+        left.setSizes([300, 300])
         split = QSplitter()
-        split.addWidget(Section("Episodes", self.episode_list))
+        split.setHandleWidth(12)
+        split.addWidget(left)
         split.addWidget(right)
         split.setStretchFactor(1, 1)
 
         central = QWidget()
         col = QVBoxLayout(central)
-        col.setContentsMargins(0, 0, 0, 0)
+        col.setContentsMargins(12, 8, 12, 8)
+        col.setSpacing(8)
         col.addWidget(self.banner_frame)
         col.addWidget(split, 1)
         self.setCentralWidget(central)
@@ -367,6 +380,7 @@ class MainWindow(QMainWindow):
         # Toolbar
         bar = self.toolbar = QToolBar("Main")
         bar.setMovable(False)
+        bar.setStyleSheet("QToolBar { padding: 6px 8px; spacing: 6px; }")
         self.addToolBar(bar)
         self.action_open = QAction("Folder…", self)
         self.action_open_files = QAction("Files…", self)
@@ -541,6 +555,7 @@ class MainWindow(QMainWindow):
         # Nothing stays selected: the same name in the new list would look selected with
         # no episode loaded, and clicking it would do nothing.
         self.episode_list.clear()
+        self.status_list.clear()
         self.cut_panel.clear()
         self.player.unload()
         self._files = None
@@ -593,6 +608,7 @@ class MainWindow(QMainWindow):
 
     def _refresh_list(self) -> None:
         self.episode_list.refresh(self.project, self._files)
+        self.status_list.refresh(self.project, self._files)
 
     def clear_folder(self) -> None:
         """Close the open folder. Its cuts stay saved; opening it again brings them back."""
@@ -613,6 +629,7 @@ class MainWindow(QMainWindow):
         self._episode_notice = ""
         self._task_notice = ""
         self.episode_list.clear()
+        self.status_list.clear()
         self.episode_list.set_sidecars({})
         self.cut_panel.clear()
         self.player.unload()
@@ -677,10 +694,18 @@ class MainWindow(QMainWindow):
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._autosave()
+        self.thumbs.cancel()
         super().closeEvent(event)
+
+    def _select_episode(self, name: str) -> None:
+        for i in range(self.episode_list.count()):
+            if self.episode_list.item(i).data(Qt.UserRole) == name:
+                self.episode_list.setCurrentRow(i)
 
     def _on_current_changed(self, cur, _prev) -> None:
         self._update_actions()
+        self.status_list.select(cur.data(Qt.UserRole) if cur is not None else None)
+        self.thumbs.cancel()
         if cur is not None:
             self.episode_selected.emit(cur.data(Qt.UserRole))
         else:
@@ -713,6 +738,7 @@ class MainWindow(QMainWindow):
             return
         self._set_episode_notice("")
         self.cut_panel.set_episode(self.project, name, info.duration, info.fps)
+        self.thumbs.load(self.tools, path, info.duration)
 
     def _on_cuts_changed(self) -> None:
         self.mark_dirty()
