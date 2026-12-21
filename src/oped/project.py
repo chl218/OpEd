@@ -44,6 +44,9 @@ class Cut:
     # True once the user changed the cut's times. A re-scan keeps an edited proposal
     # (it is a user decision, like approved/rejected) instead of replacing it.
     edited: bool = False
+    # [start, end, edited] before the time changes the user has not saved yet, else None.
+    # Reset goes back to it. The changed times are already the ones shown and exported.
+    revert: list | None = None
 
 
 @dataclass

@@ -1,3 +1,4 @@
+import json
 from pathlib import Path
 
 import pytest
@@ -8,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QPushButton
 
 from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
-from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time, tick_label, tick_times
+from oped.gui.cut_panel import BAR_HEIGHT, CutPanel, edge_plan, format_time, parse_time, tick_label, tick_times
 from oped.gui.main_window import MainWindow
 from oped.media import MediaInfo
 from oped.project import Cut, EpisodeState, Project
@@ -313,7 +314,7 @@ class FakeMP(QObject):
     def __init__(self):
         super().__init__()
         self.positions, self.sources, self.played, self.paused = [], [], 0, 0
-        self.pos, self.stopped = 0, 0
+        self.pos, self.stopped, self.dur = 0, 0, 0
         self._err = QMediaPlayer.Error.NoError
         self._status = S.NoMedia
 
@@ -337,6 +338,9 @@ class FakeMP(QObject):
 
     def position(self):
         return self.pos
+
+    def duration(self):
+        return self.dur
 
     def error(self):
         return self._err
@@ -487,14 +491,14 @@ def test_player_stop_keeps_playhead_and_drives_button(qtbot):
     pl, mp = make_player(qtbot)
     seen = []
     pl.playing_changed.connect(seen.append)
-    assert not pl.stop_button.isEnabled() and pl.stop() is False
+    assert pl.play_button.text() == "▶ Play" and pl.stop() is False
     pl.play_spans([(10.0, 100.0), (200.0, 210.0)])
-    assert pl.is_playing() and pl.stop_button.isEnabled()
+    assert pl.is_playing() and pl.play_button.text() == "■ Stop"
     mp.pos = 42000
     mp.positionChanged.emit(42000)
-    qtbot.mouseClick(pl.stop_button, Qt.LeftButton)
+    qtbot.mouseClick(pl.play_button, Qt.LeftButton)
     assert mp.paused == 1 and pl.position() == 42.0
-    assert not pl.is_playing() and not pl.stop_button.isEnabled()
+    assert not pl.is_playing() and pl.play_button.text() == "▶ Play"
     mp.positionChanged.emit(100000)  # the second span must not start
     assert mp.positions == [10000] and seen == [True, False]
 
@@ -888,19 +892,19 @@ def _bar(qtbot, cuts, selected=0, duration=1000):
     return p, pn, pn.timeline
 
 
-def _mouse(w, kind, x, held=True):
-    pos = QPointF(x, 10)
+def _mouse(w, kind, x, held=True, y=10):
+    pos = QPointF(x, y)
     button = Qt.NoButton if kind == QEvent.MouseMove else Qt.LeftButton
     buttons = Qt.LeftButton if held and kind != QEvent.MouseButtonRelease else Qt.NoButton
     QApplication.sendEvent(w, QMouseEvent(kind, pos, w.mapToGlobal(pos), button, buttons, Qt.NoModifier))
 
 
-def _drag(w, x0, x1, release=True):
-    _mouse(w, QEvent.MouseButtonPress, x0)
-    _mouse(w, QEvent.MouseMove, (x0 + x1) / 2)
-    _mouse(w, QEvent.MouseMove, x1)
+def _drag(w, x0, x1, release=True, y=10):
+    _mouse(w, QEvent.MouseButtonPress, x0, y=y)
+    _mouse(w, QEvent.MouseMove, (x0 + x1) / 2, y=y)
+    _mouse(w, QEvent.MouseMove, x1, y=y)
     if release:
-        _mouse(w, QEvent.MouseButtonRelease, x1)
+        _mouse(w, QEvent.MouseButtonRelease, x1, y=y)
 
 
 @pytest.mark.parametrize("x0,x1,expected", [
@@ -982,3 +986,192 @@ def test_dragging_a_reference_own_cut_moves_the_reference(qtbot):
     before = c.start
     _drag(pn.timeline, middle, middle + 20)
     assert c.start != before and (ref.start, ref.end) == (c.start, c.end)
+
+
+# ---------------------------------------------------------------- playing the file, marker
+
+def test_player_button_plays_the_file_from_the_playhead(qtbot):
+    pl, mp = make_player(qtbot)
+    mp.dur = 100000
+    pl.seek(42.0)
+    assert mp.positions[-1] == 42000 and mp.paused >= 1 and not pl.is_playing()  # shows the frame
+    mp.pos = 42000
+    pl.play_button.click()
+    assert mp.positions[-1] == 42000 and mp.played == 1 and pl.is_playing()
+    mp.pos = 90000
+    mp.positionChanged.emit(42100)
+    mp.positionChanged.emit(90000)
+    assert pl.is_playing()  # no end point before the end of the file
+    mp.pos = 100000
+    mp.mediaStatusChanged.emit(S.EndOfMedia)
+    assert not pl.is_playing()
+    pl.play_button.click()  # at the end: from the start again
+    assert mp.positions[-1] == 0 and pl.is_playing()
+
+
+def test_player_button_needs_a_video(qtbot):
+    pl = Player()
+    qtbot.addWidget(pl)
+    assert not pl.play_button.isEnabled()
+    pl, _mp = make_player(qtbot)
+    assert pl.play_button.isEnabled()
+    pl.unload()
+    assert not pl.play_button.isEnabled()
+
+
+def test_player_seek_before_load_and_rapid_seeks(qtbot):
+    pl, mp = make_player(qtbot, loaded=False)
+    pl.seek(30.0)
+    assert mp.positions == [] and pl.position() == 30.0
+    mp.emit_status(S.LoadedMedia)
+    assert mp.positions == [30000]
+    for t in (31.0, 32.0, 33.0, 34.0):  # a drag: the decoder gets the latest, not each one
+        pl.seek(t)
+    assert pl.position() == 34.0
+    qtbot.waitUntil(lambda: mp.positions[-1] == 34000, timeout=1000)
+    assert len(mp.positions) < 5
+
+
+def test_player_reports_position(qtbot):
+    pl, mp = make_player(qtbot)
+    seen = []
+    pl.position_changed.connect(seen.append)
+    pl.seek(5.0)
+    assert seen[-1] == 5.0
+    pl.play_spans([(10.0, 20.0)])
+    mp.positionChanged.emit(5000)  # stale: from before the jump
+    assert 5.0 not in seen[1:]
+    mp.positionChanged.emit(10500)
+    assert seen[-1] == 10.5
+
+
+def test_player_play_with_nothing_to_play_stops_what_was_playing(qtbot):
+    pl, _mp = make_player(qtbot)
+    pl.play_spans([(5.0, 8.0)])
+    pl.play_spans([(9.0, 9.0)])
+    assert not pl.is_playing()
+
+
+def test_clicking_the_bar_places_the_marker(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300), Cut("b", 600, 700)])
+    fp = pn.player
+    changes = []
+    pn.changed.connect(lambda: changes.append(1))
+    for x, selected in ((450, 0), (250, 0), (650, 1)):  # empty, selected cut, other cut
+        _mouse(bar, QEvent.MouseButtonPress, x)
+        _mouse(bar, QEvent.MouseButtonRelease, x)
+        assert fp.position() == pytest.approx(x) and bar.marker == pytest.approx(x)
+        assert pn.selected == selected and not fp.playing
+    _drag(bar, 450, 480)  # empty space: drags the marker
+    assert bar.marker == pytest.approx(480) and changes == []
+
+
+def test_marker_can_be_dragged_over_a_cut_on_the_time_marks(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 250, 280, y=BAR_HEIGHT + 5)
+    assert bar.marker == pytest.approx(280)
+    assert p.episodes["E1.mkv"].cuts[0].start == 200
+
+
+def test_moving_the_marker_while_playing_goes_on_from_there(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.play_spans([(0, 10)])
+    _drag(bar, 450, 480, release=False)
+    assert not pn.player.playing
+    _mouse(bar, QEvent.MouseButtonRelease, 480)
+    assert pn.player.playing and pn.player.spans == [(pytest.approx(480), float("inf"))]
+
+
+def test_marker_follows_playback_and_episode(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.position_changed.emit(33.0)
+    assert bar.marker == 33.0
+    pn.player._pos = 0.0
+    pn.set_episode(p, "E1.mkv", 1000, 24.0)
+    assert bar.marker == 0.0
+    pn.clear()
+    assert bar.marker is None
+
+
+@pytest.mark.parametrize("x0,x1,shown", [(250, 300, 250), (201, 151, 150), (299, 349, 350)])
+def test_dragging_a_cut_previews_the_dragged_edge(qtbot, x0, x1, shown):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.player.play_spans([(0, 10)])
+    _drag(bar, x0, x1)
+    assert pn.player.seeks[-1] == pytest.approx(shown) and not pn.player.playing
+
+
+def test_dragging_to_the_file_end_previews_a_real_frame(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 299, 5000)
+    assert p.episodes["E1.mkv"].cuts[0].end == 1000
+    assert 999 < pn.player.seeks[-1] < 1000
+
+
+# ---------------------------------------------------------------- Save / Reset
+
+def _enabled(pn, i=0):
+    return pn._save_buttons[i].isEnabled(), pn._reset_buttons[i].isEnabled()
+
+
+@pytest.mark.parametrize("change", [
+    lambda pn: _drag(pn.timeline, 250, 300),
+    lambda pn: pn.nudge(1.0),
+    lambda pn: pn.edit_time(0, "end", "05:30"),
+    lambda pn: pn.set_in(),
+])
+def test_reset_brings_back_the_times(qtbot, change):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300, "approved"), Cut("b", 600, 700)])
+    c = p.episodes["E1.mkv"].cuts[0]
+    pn.player._pos = 210.0
+    assert _enabled(pn) == (False, False)
+    change(pn)
+    pn.nudge(0.5)  # several changes: Reset undoes them all
+    assert (c.start, c.end) != (200, 300) and _enabled(pn) == (True, True)
+    assert _enabled(pn, 1) == (False, False)
+    pn._reset_buttons[0].click()
+    assert (c.start, c.end, c.edited, c.status) == (200, 300, False, "approved")
+    assert _enabled(pn) == (False, False)
+    assert pn.time_edit_widget(0, "start").text() == format_time(200)
+
+
+def test_save_makes_the_new_times_the_ones_to_go_back_to(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    c = p.episodes["E1.mkv"].cuts[0]
+    _drag(bar, 250, 300)
+    changes = []
+    pn.changed.connect(lambda: changes.append(1))
+    pn._save_buttons[0].click()
+    assert (c.start, c.end, c.edited) == (250, 350, True) and _enabled(pn) == (False, False)
+    pn.nudge(5.0)
+    pn._reset_buttons[0].click()
+    assert (c.start, c.end, c.edited) == (250, 350, True) and len(changes) == 3
+
+
+def test_save_and_reset_are_enabled_during_the_drag(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 250, 300, release=False)
+    assert _enabled(pn) == (True, True)
+    _mouse(bar, QEvent.MouseMove, 250)  # back where it was: nothing to save or reset
+    assert _enabled(pn) == (False, False)
+    _mouse(bar, QEvent.MouseButtonRelease, 250)
+    assert not p.episodes["E1.mkv"].cuts[0].edited
+
+
+def test_reset_of_a_reference_own_cut_moves_the_reference_back(qtbot):
+    p, pn = _with_reference(qtbot)
+    pn.select(0)
+    pn.nudge(5.0)
+    assert p.references[0].start == 35.0
+    pn._reset_buttons[0].click()
+    assert (p.references[0].start, p.references[0].end) == (30.0, 90.0)
+
+
+def test_reset_is_still_possible_after_reopening(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _drag(bar, 250, 300)
+    again = Project.from_json(p.folder, json.loads(json.dumps(p.to_json())))
+    pn.set_episode(again, "E1.mkv", 1000, 24.0)
+    pn._reset_buttons[0].click()
+    c = again.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end, c.edited) == (200, 300, False)

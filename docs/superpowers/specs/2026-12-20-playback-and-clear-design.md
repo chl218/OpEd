@@ -83,3 +83,18 @@ detail is our reading.
 - **Open files** opens some of a folder's episodes. Only those are listed, scanned, approved
   and exported. The folder's other episodes keep their saved cuts, and a reference in one of
   them is still used. The files must be in one folder, because a season is one folder.
+Second round, same day:
+
+- **Save and Reset on each cut.** Changed times count at once (shown, autosaved, exported).
+  Reset goes back to the times before the changes, also after reopening; Save makes the
+  current times the ones Reset goes back to. Both are enabled only when times were changed.
+- **Play/Stop under the video** plays the whole file from the marker. It replaces the
+  Stop-only button.
+- **Marker.** One lime line on the time bar: it follows playback, and Play starts from it.
+  Click the bar to place it, or drag it. Moving it while playing continues from there.
+- **Preview while dragging a cut:** the video shows the frame at the dragged edge (the start
+  when the whole cut is moved). Not for files the built-in player cannot open.
+- **Title bars:** Episodes, Video, Timeline, Cuts.
+- **One Open button** with Folder and Files, as no system dialog picks both.
+- **Scan all** scans every listed episode; **Scan selected** only the highlighted one. With no
+  reference yet, both first look for one in all listed episodes.

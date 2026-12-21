@@ -423,4 +423,62 @@ def test_open_files_scan_uses_a_reference_from_an_unselected_episode(qtbot, tmp_
     qtbot.waitUntil(lambda: not window._busy, timeout=5000)
     assert seen["readable"] == ["E1.mkv", "E2.mkv", "E3.mkv", "E4.mkv"]
     assert seen["files"] == ["E2.mkv"] and _names(window) == ["E2.mkv"]
-    assert "1 episodes, 1 flagged" in window.statusBar().currentMessage()
+    assert "1 episode, 1 flagged" in window.statusBar().currentMessage()
+
+
+# ---------------------------------------------------------------- toolbar, sections
+
+def test_one_open_button_offers_folder_and_files(window, monkeypatch):
+    menu = window.open_button.menu()
+    assert menu.actions() == [window.action_open, window.action_open_files]
+    bar_texts = [a.text() for a in window.toolbar.actions() if a.text()]
+    assert bar_texts == ["Clear folder", "Scan all", "Scan selected", "Approve all high", "Export"]
+    window._set_busy("Scanning")
+    enabled = window.open_button.isEnabled()
+    window._set_busy("")
+    assert not enabled and window.open_button.isEnabled()
+
+
+def test_sections_have_titles(qtbot):
+    from oped.gui.section import Section
+
+    w = MainWindow()  # the real player: only a widget gets a section
+    qtbot.addWidget(w)
+    assert sorted(s.title() for s in w.findChildren(Section)) == ["Cuts", "Episodes", "Timeline", "Video"]
+
+
+@pytest.mark.parametrize("action,expected", [("action_scan", None), ("action_scan_selected", ["E3.mkv"])])
+def test_scan_all_and_scan_selected(qtbot, tmp_path, window, monkeypatch, action, expected):
+    season = _saved_season(tmp_path)
+    monkeypatch.setattr(main_window, "probe", raise_(OSError("not a video")))
+    window.open_folder(season)
+    assert window.action_scan.isEnabled() and not window.action_scan_selected.isEnabled()
+    window.episode_list.setCurrentRow(2)
+    assert window.action_scan_selected.isEnabled()
+    seen = []
+    monkeypatch.setattr(main_window, "make_feature_source", lambda *a: lambda name: None)
+    monkeypatch.setattr(main_window, "scan", lambda *a, files=None, **k: seen.append(files))
+    getattr(window, action).trigger()
+    assert not window.action_scan_selected.isEnabled()  # busy
+    qtbot.waitUntil(lambda: not window._busy, timeout=5000)
+    assert seen == [expected]
+    count = "4 episodes" if expected is None else "1 episode,"
+    assert count in window.statusBar().currentMessage()
+
+
+def test_scan_selected_without_a_reference_looks_in_all_open_episodes(qtbot, tmp_path, window, monkeypatch):
+    season = _saved_season(tmp_path)
+    monkeypatch.setattr(main_window, "probe", raise_(OSError("not a video")))
+    window.open_folder(season)
+    window.project.references = []
+    window.episode_list.setCurrentRow(1)
+    ref = Reference("n", "OP", "OP 1", "E1.mkv", 0, 90)
+    searched, seen = [], []
+    monkeypatch.setattr(main_window, "make_feature_source", lambda *a: lambda name: None)
+    monkeypatch.setattr(main_window, "reference_candidates",
+                        lambda view, feats: searched.extend(view.episodes) or [(ref, 4)])
+    monkeypatch.setattr(main_window, "confirm_candidates", lambda *a: [ref])
+    monkeypatch.setattr(main_window, "scan", lambda *a, files=None, **k: seen.append(files))
+    window.action_scan_selected.trigger()
+    qtbot.waitUntil(lambda: bool(seen) and not window._busy, timeout=5000)
+    assert searched == ["E1.mkv", "E2.mkv", "E3.mkv", "E4.mkv"] and seen == [["E2.mkv"]]

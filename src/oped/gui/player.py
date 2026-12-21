@@ -6,19 +6,23 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtCore import Qt, QTimer, QUrl, Signal
 from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..media import Tools, run
 
 PREVIEW_SECONDS = 10.0
 PREVIEW_TIMEOUT = 120.0
+PLAY_TEXT, STOP_TEXT = "▶ Play", "■ Stop"
+SEEK_INTERVAL_MS = 50  # while dragging, the decoder gets the latest position this often
+TO_END = float("inf")
 LANDING_SLACK = 0.5  # positions below span start minus this are stale (pre-seek)
 
 
 class Player(QWidget):
     error_occurred = Signal(str)
     playing_changed = Signal(bool)
+    position_changed = Signal(float)  # the playhead, in episode time
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -40,6 +44,11 @@ class Player(QWidget):
         self._preview_offset = 0.0  # source time of the loaded preview clip's start
         self._in_preview = False
         self._last_pos = 0.0
+        self._seek_to: float | None = None  # requested, not yet given to the media player
+        self._seek_timer = QTimer(self)
+        self._seek_timer.setSingleShot(True)
+        self._seek_timer.setInterval(SEEK_INTERVAL_MS)
+        self._seek_timer.timeout.connect(self._apply_seek)
         self._playing = False  # playing, or waiting for the media to load
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
@@ -47,13 +56,14 @@ class Player(QWidget):
         self._placeholder.setMinimumHeight(180)
         self._layout.addWidget(self._placeholder, 1)
         # Lives here, not in the cut panel: that is disabled while a scan or export runs.
-        self.stop_button = QPushButton("■ Stop")
-        self.stop_button.setToolTip("Stop playback (Esc)")
-        self.stop_button.setFocusPolicy(Qt.NoFocus)
-        self.stop_button.setEnabled(False)
-        self.stop_button.clicked.connect(self.stop)
+        self.play_button = QPushButton(STOP_TEXT)
+        self.play_button.setMinimumWidth(self.play_button.sizeHint().width())
+        self.play_button.setToolTip("Play the episode from the marker, or stop (Esc)")
+        self.play_button.setFocusPolicy(Qt.NoFocus)
+        self.play_button.clicked.connect(self.toggle_play)
+        self._update_button()
         controls = QHBoxLayout()
-        controls.addWidget(self.stop_button)
+        controls.addWidget(self.play_button)
         controls.addStretch(1)
         self._layout.addLayout(controls)
 
@@ -113,7 +123,10 @@ class Player(QWidget):
             self._loaded = False  # Qt ignores setSource(same url) and emits no status
         self._source_failed = False
         self._last_pos = 0.0
-        if not self._ensure_backend():
+        ready = self._ensure_backend()
+        self._update_button()
+        self.position_changed.emit(0.0)
+        if not ready:
             return
         self._show_video(True)
         self._mp.stop()
@@ -133,6 +146,7 @@ class Player(QWidget):
             self._mp.setSource(QUrl())
             self._show_video(False)
         self._reset_preview_state()  # after the clip's file is released
+        self._update_button()
 
     def is_playing(self) -> bool:
         return self._playing
@@ -152,11 +166,26 @@ class Player(QWidget):
         self._set_playing(False)
         return True
 
+    def play_from(self, t: float) -> None:
+        """Play the file from ``t`` to its end; at the end, from the start again."""
+        length = 0.0 if self._mp is None or self._source_failed else self._mp.duration() / 1000.0
+        self.play_spans([(0.0 if 0 < length <= t + 0.05 else max(0.0, t), TO_END)])
+
+    def toggle_play(self) -> None:
+        if not self.stop():
+            self.play_from(self.position())
+
+    def _update_button(self) -> None:
+        self.play_button.setText(STOP_TEXT if self._playing else PLAY_TEXT)
+        self.play_button.setEnabled(self._path is not None and not self._backend_failed)
+
     def _set_playing(self, on: bool) -> None:
         if on == self._playing:
             return
         self._playing = on
-        self.stop_button.setEnabled(on)
+        self._update_button()
+        if not on:
+            self.position_changed.emit(self.position())
         self.playing_changed.emit(on)
 
     def _sync_loaded(self) -> None:
@@ -173,6 +202,8 @@ class Player(QWidget):
             pass
 
     def position(self) -> float:
+        if self._seek_to is not None:
+            return self._seek_to
         if self._in_preview:
             return self._mp.position() / 1000.0 + self._preview_offset
         if self._mp is None or self._source_failed:
@@ -180,19 +211,33 @@ class Player(QWidget):
         return self._mp.position() / 1000.0
 
     def seek(self, t: float) -> None:
-        self._last_pos = float(t)
+        """Stop there: move the playhead to ``t`` and show that frame. Calls in quick
+        succession (a drag) are thinned out; the last one always counts."""
+        self.stop()
         self._reset_sequence()
-        if self._mp is None:
+        self._last_pos = max(0.0, float(t))
+        if self._mp is not None and self._path is not None and not self._source_failed:
+            self._seek_to = self._last_pos  # applied by _on_status if still loading
+            if not self._seek_timer.isActive():
+                self._apply_seek()
+        self.position_changed.emit(self._last_pos)
+
+    def _apply_seek(self) -> None:
+        if self._seek_to is None:
             return
-        if self._in_preview:
-            self._restore_source()
-        if self._source_failed:
-            return  # player is on a preview clip, not the source
-        self._mp.setPosition(int(max(0.0, t) * 1000))
+        self._sync_loaded()
+        if not self._loaded:
+            return
+        t, self._seek_to = self._seek_to, None
+        self._mp.pause()  # a stopped player shows no frame
+        self._mp.setPosition(round(t * 1000))
+        self._seek_timer.start()
 
     def play_spans(self, spans: list[tuple[float, float]]) -> None:
         spans = [s for s in spans if s[1] > s[0]]
         self._reset_sequence()
+        if not spans:
+            self.stop()  # not left running with no end point
         if not spans or self._path is None or not self._ensure_backend():
             return
         if self._in_preview:
@@ -211,6 +256,7 @@ class Player(QWidget):
 
     # ---- span sequencing ----
     def _reset_sequence(self) -> None:
+        self._seek_to = None
         self._spans = []
         self._index = -1
         self._landing = None
@@ -237,7 +283,11 @@ class Player(QWidget):
         self._mp.play()
 
     def _on_position(self, ms: int) -> None:
-        if self._in_preview or not self._spans or not 0 <= self._index < len(self._spans):
+        if self._in_preview:
+            if self._playing:
+                self.position_changed.emit(self.position())
+            return
+        if not self._spans or not 0 <= self._index < len(self._spans):
             return
         pos = ms / 1000.0
         end = self._spans[self._index][1]
@@ -246,6 +296,7 @@ class Player(QWidget):
             if not lo <= pos < hi:
                 return  # stale position from before the seek took effect
             self._landing = None
+        self.position_changed.emit(pos)
         if pos >= end:
             self._start_next()
 
@@ -268,6 +319,8 @@ class Player(QWidget):
             if self._pending:
                 self._pending = False
                 self._start_next()
+            else:
+                self._apply_seek()
         elif status in (S.NoMedia, S.LoadingMedia, S.InvalidMedia):
             self._loaded = False
         elif status == S.EndOfMedia:

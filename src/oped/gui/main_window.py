@@ -28,10 +28,12 @@ from PySide6.QtWidgets import (
     QListWidget,
     QListWidgetItem,
     QMainWindow,
+    QMenu,
     QMessageBox,
     QPushButton,
     QSplitter,
     QToolBar,
+    QToolButton,
     QVBoxLayout,
     QWidget,
 )
@@ -44,9 +46,10 @@ from ..media import Tools, ToolsMissing, find_tools, probe, run
 from ..project import (EpisodeState, Project, Reference, confidence_level, load_project,
                        local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
-from .cut_panel import PLAY_TEXT, STOP_TEXT, CutPanel, format_time
+from .cut_panel import CutPanel, format_time
 from .episode_list import EpisodeList
-from .player import Player
+from .player import PLAY_TEXT, STOP_TEXT, Player
+from .section import Section
 from .workers import Worker
 
 AUTOSAVE_MS = 500
@@ -308,6 +311,7 @@ class MainWindow(QMainWindow):
         self._worker: Worker | None = None
         self._feats = None
         self._export_ctx: dict = {}
+        self._scan_files: list[str] | None = None  # what the running scan covers, None for all
         self._save_failed = False  # the last save failed: the project has unsaved changes
         self._closed = False  # set once the window closed; late worker signals are ignored
         self._cancel = threading.Event()
@@ -346,10 +350,10 @@ class MainWindow(QMainWindow):
         right_col = QVBoxLayout(right)
         right_col.setContentsMargins(0, 0, 0, 0)
         if isinstance(self.player, QWidget):
-            right_col.addWidget(self.player, 2)
+            right_col.addWidget(Section("Video", self.player), 2)
         right_col.addWidget(self.cut_panel, 3)
         split = QSplitter()
-        split.addWidget(self.episode_list)
+        split.addWidget(Section("Episodes", self.episode_list))
         split.addWidget(right)
         split.setStretchFactor(1, 1)
 
@@ -361,15 +365,18 @@ class MainWindow(QMainWindow):
         self.setCentralWidget(central)
 
         # Toolbar
-        bar = QToolBar("Main")
+        bar = self.toolbar = QToolBar("Main")
         bar.setMovable(False)
         self.addToolBar(bar)
-        self.action_open = QAction("Open folder", self)
-        self.action_open_files = QAction("Open files", self)
+        self.action_open = QAction("Folder…", self)
+        self.action_open_files = QAction("Files…", self)
         self.action_open_files.setToolTip("Open some of a folder's episodes instead of all")
         self.action_clear = QAction("Clear folder", self)
         self.action_clear.setToolTip("Close this folder. Your cuts stay saved with it.")
-        self.action_scan = QAction("Scan", self)
+        self.action_scan = QAction("Scan all", self)
+        self.action_scan.setToolTip("Look for the opening/ending in every episode listed")
+        self.action_scan_selected = QAction("Scan selected", self)
+        self.action_scan_selected.setToolTip("Look for it only in the selected episode")
         self.action_approve = QAction("Approve all high", self)
         self.action_approve.setToolTip(
             "Approve every proposed cut with high confidence, and every manual cut: the "
@@ -379,10 +386,19 @@ class MainWindow(QMainWindow):
         self.action_open.triggered.connect(self._choose_folder)
         self.action_open_files.triggered.connect(self._choose_files)
         self.action_clear.triggered.connect(self.clear_folder)
-        self.action_scan.triggered.connect(self.start_scan)
+        self.action_scan.triggered.connect(lambda: self.start_scan())
+        self.action_scan_selected.triggered.connect(self._scan_selected)
         self.action_approve.triggered.connect(self.approve_all_high)
         self.action_export.triggered.connect(self.start_export)
-        for a in (self.action_open, self.action_open_files, self.action_clear, self.action_scan,
+        # One button, two choices: no system dialog picks both folders and files.
+        self.open_button = QToolButton()
+        self.open_button.setText("Open")
+        self.open_button.setPopupMode(QToolButton.InstantPopup)
+        menu = QMenu(self.open_button)
+        menu.addActions([self.action_open, self.action_open_files])
+        self.open_button.setMenu(menu)
+        bar.addWidget(self.open_button)
+        for a in (self.action_clear, self.action_scan, self.action_scan_selected,
                   self.action_approve, self.action_export):
             bar.addAction(a)
 
@@ -474,8 +490,11 @@ class MainWindow(QMainWindow):
         )
         has_work = has_work and not self._busy
         self.action_scan.setEnabled(has_work)
+        self.action_scan_selected.setEnabled(
+            has_work and self.episode_list.currentItem() is not None)
         self.action_export.setEnabled(has_work)
         self.action_approve.setEnabled(has_work)
+        self.open_button.setEnabled(not self._busy)
         self.action_open.setEnabled(not self._busy)
         self.action_open_files.setEnabled(not self._busy)
         self.action_clear.setEnabled(self.season is not None and not self._busy)
@@ -661,6 +680,7 @@ class MainWindow(QMainWindow):
         super().closeEvent(event)
 
     def _on_current_changed(self, cur, _prev) -> None:
+        self._update_actions()
         if cur is not None:
             self.episode_selected.emit(cur.data(Qt.UserRole))
         else:
@@ -815,9 +835,17 @@ class MainWindow(QMainWindow):
                 cp.select(keep)
 
     # ---- scan ----
-    def start_scan(self) -> None:
+    def _scan_selected(self) -> None:
+        cur = self.episode_list.currentItem()
+        if cur is not None:
+            self.start_scan([cur.data(Qt.UserRole)])
+
+    def start_scan(self, files: list[str] | None = None) -> None:
+        """Scan ``files``, or every open episode. With no reference yet, one is first looked
+        for in all open episodes: it takes several to see what repeats."""
         if not self._ready():
             return
+        self._scan_files = files if files is not None else self._files
         self._set_task_notice("")
         # The whole folder: a reference may be in an episode that is not open.
         feats = make_feature_source(self.tools, self._folder_season, default_cache_dir())
@@ -890,7 +918,7 @@ class MainWindow(QMainWindow):
 
     def _run_scan(self) -> None:
         snapshot = copy.deepcopy(self.project)
-        feats, files = self._feats, self._files
+        feats, files = self._feats, self._scan_files
 
         def work(progress):
             scan(snapshot, feats, progress, duration=getattr(feats, "duration", None), files=files)
@@ -909,10 +937,11 @@ class MainWindow(QMainWindow):
         self._set_busy("")
         self._refresh_views()
         self.mark_dirty()
-        done = [st for name, st in scanned.episodes.items() if self._is_open(name)]
+        files = self._scan_files
+        done = [st for name, st in scanned.episodes.items() if files is None or name in files]
         flagged = sum(1 for st in done if st.flags)
         self.statusBar().showMessage(
-            f"Scan finished: {len(done)} episodes, {flagged} flagged.", 10000)
+            f"Scan finished: {len(done)} episode{'' if len(done) == 1 else 's'}, {flagged} flagged.", 10000)
 
     def _is_open(self, name: str) -> bool:
         return self._files is None or name in self._files

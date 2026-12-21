@@ -39,13 +39,19 @@ class FakePlayer:
         self.seeks = []
         self.playing = False
         self.playing_changed = FakeSignal()
+        self.position_changed = FakeSignal()
 
     def position(self) -> float:
         return self._pos
 
     def seek(self, t: float) -> None:
+        self.stop()
         self._pos = t
         self.seeks.append(t)
+        self.position_changed.emit(t)
+
+    def play_from(self, t: float) -> None:
+        self.play_spans([(t, float("inf"))])
 
     def play_spans(self, spans) -> None:
         self.spans = list(spans)

@@ -5,7 +5,7 @@ import math
 import re
 
 from PySide6.QtCore import QPointF, QRectF, Qt, Signal
-from PySide6.QtGui import QColor, QPainter, QPen
+from PySide6.QtGui import QColor, QPainter, QPen, QPolygonF
 from PySide6.QtWidgets import (
     QComboBox,
     QDialog,
@@ -24,6 +24,8 @@ from PySide6.QtWidgets import (
 
 from ..project import Cut, Project, Reference, confidence_level, new_id
 from ..scan import variant_flag
+from .player import PLAY_TEXT, STOP_TEXT
+from .section import Section
 
 MIN_GAP = 0.05
 ADD_CUT_SECONDS = 60.0
@@ -34,12 +36,12 @@ STATUS_COLORS = {
     "rejected": QColor("#c0392b"),
 }
 
-PLAY_TEXT, STOP_TEXT = "▶ Play", "■ Stop"
-
 BAR_HEIGHT, RULER_HEIGHT = 28, 20
 GRAB_PX = 6  # how close to a cut's end the mouse grabs that end
 DRAG_THRESHOLD = 3  # px; less is an unsteady click, not a drag
 TICK_MIN_PX = 60
+MARKER_COLOR = QColor("lime")
+SAME_TIME = 0.0005  # s; closer than the shown milliseconds
 TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
 
 _TIME_RE = re.compile(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
@@ -200,23 +202,29 @@ class Timeline(QWidget):
     """The episode as a bar with its cuts, and time marks below it.
 
     It only reports what the mouse does; the panel changes the cuts. Clicking a cut selects
-    it. Dragging the selected cut reports ``part`` ("start", "end" or "move") and the
+    it. Clicking anywhere, or dragging on free space or on the time marks, moves the marker.
+    Dragging the selected cut reports ``part`` ("start", "end" or "move") and the
     distance in seconds since the press."""
 
     cut_clicked = Signal(int)
     dragged = Signal(str, float)
     drag_finished = Signal()
+    marker_moved = Signal(float)
+    marker_released = Signal()
 
     def __init__(self):
         super().__init__()
         self.setFixedHeight(BAR_HEIGHT + RULER_HEIGHT)
         self.setMouseTracking(True)  # for the cursor shapes
         self.setFocusPolicy(Qt.ClickFocus)  # a press first commits a time being typed
-        self.setToolTip("Drag the selected cut to move it, or one of its ends to adjust it.")
+        self.setToolTip("Click to place the marker. Drag the selected cut to move it, "
+                        "or one of its ends to adjust it.")
         self.duration = 0.0
         self.cuts: list[Cut] = []
         self.selected = -1
-        self._part: str | None = None  # what a press grabbed
+        self.marker: float | None = None  # where playback is, or starts
+        # What a press grabbed: a part of the selected cut, "marker", or "click" (another cut)
+        self._part: str | None = None
         self._press_x = 0.0
         self._dragging = False  # the press moved past DRAG_THRESHOLD
 
@@ -224,7 +232,14 @@ class Timeline(QWidget):
         self.duration, self.cuts, self.selected = duration, cuts, selected
         self.update()
 
+    def set_marker(self, t: float | None) -> None:
+        self.marker = t
+        self.update()
+
     # ---- mouse ----
+    def _time_at(self, x: float) -> float:
+        return min(max(0.0, x / self.width() * self.duration), self.duration)
+
     def _span_px(self, c: Cut) -> tuple[float, float]:
         return c.start / self.duration * self.width(), c.end / self.duration * self.width()
 
@@ -255,22 +270,34 @@ class Timeline(QWidget):
             return
         x = event.position().x()
         self._press_x, self._dragging = x, False
-        self._part = self._part_at(x)
-        if self._part is None and (i := self._cut_at(x)) >= 0:
-            self.cut_clicked.emit(i)
+        if self.duration <= 0:
+            return
+        self._part = self._part_at(x) if event.position().y() < BAR_HEIGHT else "marker"
+        if self._part is None:
+            i = self._cut_at(x)
+            self._part = "click" if i >= 0 else "marker"
+            if i >= 0:
+                self.cut_clicked.emit(i)
+        if self._part == "marker":
+            self.marker_moved.emit(self._time_at(x))
 
     def mouseMoveEvent(self, event) -> None:
         x = event.position().x()
         if self._part is not None and not event.buttons() & Qt.LeftButton:
             self._finish_drag()  # the release went elsewhere, e.g. to a dialog
         if self._part is None:
-            part = self._part_at(x)
+            part = self._part_at(x) if event.position().y() < BAR_HEIGHT else None
             self.setCursor(Qt.ArrowCursor if part is None else
                            Qt.OpenHandCursor if part == "move" else Qt.SizeHorCursor)
             return
         if not self._dragging and abs(x - self._press_x) < DRAG_THRESHOLD:
             return
+        if self._part == "marker":
+            self.marker_moved.emit(self._time_at(x))
+            return
         self._dragging = True
+        if self._part == "click":
+            return  # only the selected cut can be dragged
         self.dragged.emit(self._part, (x - self._press_x) / self.width() * self.duration)
 
     def mouseReleaseEvent(self, event) -> None:
@@ -278,9 +305,15 @@ class Timeline(QWidget):
             self._finish_drag()
 
     def _finish_drag(self) -> None:
-        was, self._part, self._dragging = self._dragging, None, False
-        if was:
+        part, dragged = self._part, self._dragging
+        self.cancel_drag()
+        if part == "marker":
+            self.marker_released.emit()
+        elif dragged and part != "click":
             self.drag_finished.emit()
+        elif part is not None and not dragged:  # a click on a cut
+            self.marker_moved.emit(self._time_at(self._press_x))
+            self.marker_released.emit()
 
     def cancel_drag(self) -> None:
         """Forget the press: further moves do nothing until the next one."""
@@ -309,6 +342,15 @@ class Timeline(QWidget):
             size = metrics.horizontalAdvance(text)
             left = min(max(0.0, x - size / 2), w - size)
             p.drawText(QPointF(left, BAR_HEIGHT + 4 + metrics.ascent()), text)
+        if self.marker is not None:
+            x = min(max(1.0, self.marker / self.duration * w), w - 1)
+            p.setPen(QPen(QColor("black"), 4))  # an outline, to stand out on any cut colour
+            p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+            p.setPen(QPen(MARKER_COLOR, 2))
+            p.drawLine(QPointF(x, 0), QPointF(x, self.height()))
+            p.setBrush(MARKER_COLOR)
+            p.setPen(QPen(QColor("black"), 1))
+            p.drawPolygon(QPolygonF([QPointF(x - 6, 0), QPointF(x + 6, 0), QPointF(x, 8)]))
         p.end()
 
 
@@ -326,9 +368,13 @@ class CutPanel(QWidget):
         self.edge = "start"
         self._edits: dict[tuple[int, str], TimeEdit] = {}
         self._play_buttons: list[QPushButton] = []
+        self._save_buttons: list[QPushButton] = []
+        self._reset_buttons: list[QPushButton] = []
+        self._resume = False  # the marker was moved while playing: go on from there
         self._playing_id: str | None = None  # the cut being played from this panel
         self._drag: tuple[Cut, float, float] | None = None  # dragged cut, times at the press
         player.playing_changed.connect(self._on_playing_changed)
+        player.position_changed.connect(self._on_position_changed)
 
         self.add_button = QPushButton("+ Add cut")
         self.ref_button = QPushButton("Mark as reference")
@@ -338,6 +384,8 @@ class CutPanel(QWidget):
         self.timeline.cut_clicked.connect(self.select)
         self.timeline.dragged.connect(self._on_dragged)
         self.timeline.drag_finished.connect(self._end_drag)
+        self.timeline.marker_moved.connect(self._on_marker_moved)
+        self.timeline.marker_released.connect(self._on_marker_released)
         self.message = QLabel("")
         self.rows_host = QWidget()
         self.rows_layout = QVBoxLayout(self.rows_host)
@@ -351,11 +399,16 @@ class CutPanel(QWidget):
         top.addWidget(self.add_button)
         top.addWidget(self.ref_button)
         top.addStretch(1)
+        cuts = QWidget()
+        cuts_col = QVBoxLayout(cuts)
+        cuts_col.setContentsMargins(0, 0, 0, 0)
+        cuts_col.addLayout(top)
+        cuts_col.addWidget(self.message)
+        cuts_col.addWidget(scroll, 1)
         col = QVBoxLayout(self)
-        col.addLayout(top)
-        col.addWidget(self.timeline)
-        col.addWidget(self.message)
-        col.addWidget(scroll, 1)
+        col.setContentsMargins(0, 0, 0, 0)
+        col.addWidget(Section("Timeline", self.timeline))
+        col.addWidget(Section("Cuts", cuts), 1)
         self._update_enabled()
 
     # ---- model access ----
@@ -373,6 +426,7 @@ class CutPanel(QWidget):
         self.project, self.file, self.duration, self.fps = project, file, duration, fps
         self.edge = "start"
         self.selected = -1
+        self.timeline.set_marker(self.player.position())
         self.message.setText("" if self._cuts() else "No cuts in this episode.")
         if self._cuts():
             self.selected = 0
@@ -383,6 +437,7 @@ class CutPanel(QWidget):
         self.project, self.file, self.duration, self.fps = None, "", 0.0, None
         self.selected = -1
         self.edge = "start"
+        self.timeline.set_marker(None)
         self.message.setText(message)
         self._refresh()
 
@@ -419,6 +474,35 @@ class CutPanel(QWidget):
         """Record a time edit. An edited proposal survives a re-scan (``Cut.edited``), and
         editing a reference's own cut moves the reference with it."""
         c.edited = True
+        if c.revert is not None and (abs(c.start - c.revert[0]) < SAME_TIME
+                                     and abs(c.end - c.revert[1]) < SAME_TIME):
+            c.start, c.end, c.edited = c.revert  # changed back by hand
+            c.revert = None
+        self._sync_reference(c)
+
+    def _remember(self, c: Cut) -> None:
+        """Call before changing a cut's times: Reset goes back to the first ones remembered."""
+        if c.revert is None:
+            c.revert = [c.start, c.end, c.edited]
+
+    def save_times(self, index: int) -> None:
+        """Keep the changed times: Reset now goes back to these."""
+        cuts = self._cuts()
+        if 0 <= index < len(cuts) and cuts[index].revert is not None:
+            cuts[index].revert = None
+            self._mutated()
+
+    def reset_times(self, index: int) -> None:
+        """Undo every time change since the last save (or since the scan)."""
+        cuts = self._cuts()
+        if 0 <= index < len(cuts) and cuts[index].revert is not None:
+            c = cuts[index]
+            c.start, c.end, c.edited = c.revert
+            c.revert = None
+            self._sync_reference(c)
+            self._mutated()
+
+    def _sync_reference(self, c: Cut) -> None:
         ref = self._own_reference(c)
         if ref is not None:
             ref.start, ref.end = c.start, c.end
@@ -427,6 +511,7 @@ class CutPanel(QWidget):
         c = self._current()
         if c is None:
             return False
+        self._remember(c)
         if self.edge == "start":
             c.start = min(max(0.0, value), c.end - MIN_GAP)
         else:
@@ -445,6 +530,7 @@ class CutPanel(QWidget):
             if part != "move":
                 self.edge = part
         c, start, end = self._drag
+        self._remember(c)
         if part == "start":
             c.start = min(max(0.0, start + delta), end - MIN_GAP)
         elif part == "end":
@@ -455,10 +541,30 @@ class CutPanel(QWidget):
         self._edited(c)
         for edge, value in (("start", c.start), ("end", c.end)):
             self._edits[(self.selected, edge)].show_time(format_time(value))
+        self._update_edit_buttons()
         self.timeline.update()
+        self.player.seek(self._shown(c.end if part == "end" else c.start))
+
+    def _shown(self, t: float) -> float:
+        """``t``, but never past the last frame: there is no picture at the very end."""
+        return max(0.0, min(t, self.duration - self.frame_step()))
+
+    def _on_position_changed(self, t: float) -> None:
+        if self.project is not None:
+            self.timeline.set_marker(t)
+
+    def _on_marker_moved(self, t: float) -> None:
+        self._resume = self._resume or self.player.is_playing()
+        self.player.seek(self._shown(t))
+
+    def _on_marker_released(self) -> None:
+        if self._resume:
+            self._resume = False
+            self.player.play_from(self.player.position())
 
     def _end_drag(self) -> None:
         self.timeline.cancel_drag()
+        self._resume = False
         if self._drag is not None:
             self._drag = None
             self._mutated()
@@ -610,6 +716,11 @@ class CutPanel(QWidget):
         for c, b in zip(self._cuts(), self._play_buttons):
             b.setText(STOP_TEXT if c.id == self._playing_id else PLAY_TEXT)
 
+    def _update_edit_buttons(self) -> None:
+        for c, save, reset in zip(self._cuts(), self._save_buttons, self._reset_buttons):
+            save.setEnabled(c.revert is not None)
+            reset.setEnabled(c.revert is not None)
+
     def mark_reference(self) -> None:
         c = self._current()
         if c is None or self.project is None:
@@ -647,6 +758,7 @@ class CutPanel(QWidget):
             except ValueError:
                 ok = False
             if ok:
+                self._remember(c)
                 length = c.end - c.start
                 if edge == "start":
                     if t > c.end - MIN_GAP:
@@ -691,12 +803,13 @@ class CutPanel(QWidget):
                 item.widget().hide()
                 item.widget().deleteLater()
         self._edits = {}
-        self._play_buttons = []
+        self._play_buttons, self._save_buttons, self._reset_buttons = [], [], []
         cuts = self._cuts()
         refs = {r.id: r for r in (self.project.references if self.project else [])}
         for i, c in enumerate(cuts):
             self.rows_layout.insertWidget(i, self._make_row(i, c, refs))
         self._update_play_buttons()
+        self._update_edit_buttons()
         self.timeline.set_data(self.duration, cuts, self.selected)
         self._update_enabled()
 
@@ -721,6 +834,8 @@ class CutPanel(QWidget):
         lay.addWidget(QLabel(confidence_level(c.confidence)))
         for text, fn in (
             (PLAY_TEXT, lambda i=i: self.toggle_play(i)),
+            ("Save", lambda i=i: self.save_times(i)),
+            ("Reset", lambda i=i: self.reset_times(i)),
             ("Approve", lambda i=i: self._row_action(i, "approved")),
             ("Reject", lambda i=i: self._row_action(i, "rejected")),
             ("Delete", lambda i=i: self.delete(i)),
@@ -729,8 +844,17 @@ class CutPanel(QWidget):
             # clicked passes `checked`, which would otherwise replace the row index
             b.clicked.connect(lambda _checked=False, fn=fn: fn())
             lay.addWidget(b)
-            if text == PLAY_TEXT:
-                self._play_buttons.append(b)
+            metrics = b.fontMetrics()  # narrower than the default, so the row fits
+            b.setFixedWidth(20 + max(metrics.horizontalAdvance(t) for t in (
+                (PLAY_TEXT, STOP_TEXT) if text == PLAY_TEXT else (text,))))
+            buttons = {PLAY_TEXT: self._play_buttons, "Save": self._save_buttons,
+                       "Reset": self._reset_buttons}.get(text)
+            if buttons is not None:
+                buttons.append(b)
+            if text == "Save":
+                b.setToolTip("Keep the changed times; Reset then goes back to these")
+            elif text == "Reset":
+                b.setToolTip("Go back to the times before your changes")
         row.mousePressEvent = lambda _e, i=i: self.select(i)
         return row
 
