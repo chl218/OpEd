@@ -152,4 +152,6 @@ Ninth round, 2026-12-21 (replaces the eighth's rule):
   ending is followed back over credits on black, to the first blank picture before them. Without
   black within 1.5 s the silence decides as before; the rule for fades is gone.
 - The button is now called "Extend to black".- Frames at the edge of the black in which the neighbouring scene already shows as a few bright
-  dots (up to 3 in the sample openings) stay with that scene.
+  dots (up to 3 in the sample openings) stay with that scene.- A fully white picture counts like a black one, and white that turns into black (within 0.5 s)
+  is one gap with it. Of several gaps near an end, the nearest counts.- White with a little text on it (the sample openings end on a "Created by" card) is followed to
+  its end only if the cut already ends within it: a card after the cut may be the episode's title.

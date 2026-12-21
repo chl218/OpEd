@@ -1084,7 +1084,7 @@ class MainWindow(QMainWindow):
                 return
             self._set_busy("")
             if tuple(times) == (start, end):
-                self.statusBar().showMessage("There is no black picture or silence beyond the ends of this cut.", 10000)
+                self.statusBar().showMessage("There is no black or white picture, or silence, beyond the ends of this cut.", 10000)
                 return
             self.cut_panel.set_times(cut, *times)
             self.statusBar().showMessage(

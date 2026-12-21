@@ -139,3 +139,56 @@ def test_no_audio(tools, tmp_path):
     path = tmp_path / "mute.mkv"
     run([tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "color=c=green:s=160x90:d=5", str(path)])
     assert fill_gap(tools, probe(tools, path), 1.0, 2.0, "OP") == (1.0, 2.0)
+
+# ---------------------------------------------------------------- white
+
+NEAR_WHITE = "0xF5F5F5"
+
+
+@pytest.mark.parametrize("white", ["white", NEAR_WHITE])
+def test_white_counts_like_black(tools, tmp_path, white):
+    pictures = [("green", 25), (white, 5), ("red", 20), (white, 1), ("blue", 9)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 30.0, 49.5, "OP") == pytest.approx((25, 51), abs=0.05)
+    assert fill_gap(tools, info, 30.0, 49.5, "ED") == pytest.approx((25, 51), abs=0.05)
+
+
+def test_white_running_into_black_is_one_gap(tools, tmp_path):
+    """The end of the opening is found where the white begins, seconds before the black."""
+    pictures = [("green", 20), ("white", 2), ("black", 3), ("red", 15), ("white", 4), ("0x808080", 0.25), ("black", 1),
+                ("blue", 14.75)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 25.0, 40.0, "OP") == pytest.approx((20, 45.25), abs=0.05)
+
+
+def test_a_bright_scene_or_text_on_white_is_not_white(tools, tmp_path):
+    text = "white,drawbox=x=40:y=40:w=20:h=6:color=black:t=fill"
+    info = _media(tools, tmp_path / "a.mkv", [(text, 20), ("red", 20), ("0xC8C8C8", 20)], LOUD_60)
+    assert fill_gap(tools, info, 20.0, 40.0, "ED") == (20.0, 40.0)
+
+
+def test_two_gaps_with_a_picture_between_stay_two(tools, tmp_path):
+    pictures = [("green", 20), ("black", 2), ("blue", 0.25), ("black", 1), ("red", 36.75)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 23.25, 40.0, "OP")[0] == pytest.approx(22.25, abs=0.05)
+
+CARD = "white,drawbox=x=40:y=40:w=40:h=6:color=black:t=fill"  # 1.7 % of the picture
+
+
+def test_a_credit_on_white_is_followed_to_its_end(tools, tmp_path):
+    """The cut ends in the middle of the opening's last card: seconds before the black."""
+    pictures = [("green", 18), ("black", 1), (CARD, 5), ("red", 14), (CARD, 5), ("black", 1), ("blue", 16)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 22.5, 39.0, "OP") == pytest.approx((18, 44), abs=0.05)
+
+
+def test_a_card_that_leads_straight_into_a_scene(tools, tmp_path):
+    info = _media(tools, tmp_path / "a.mkv", [("green", 19), (CARD, 5), ("red", 14), (CARD, 5), ("blue", 17)], LOUD_60)
+    assert fill_gap(tools, info, 22.5, 39.0, "OP") == pytest.approx((19, 43), abs=0.05)
+
+
+def test_the_episodes_title_card_stays(tools, tmp_path):
+    pictures = [("green", 10), (CARD, 5), ("red", 20), (CARD, 5), ("blue", 5), ("red", 5), ("black", 1), (CARD, 5), ("blue", 4)]
+    info = _media(tools, tmp_path / "a.mkv", pictures, LOUD_60)
+    assert fill_gap(tools, info, 15.0, 35.0, "OP") == (15.0, 35.0)
+    assert fill_gap(tools, info, 45.0, 50.0, "OP")[1] == pytest.approx(51, abs=0.05)  # just the black before it

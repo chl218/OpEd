@@ -197,8 +197,8 @@ class CutPanel(QWidget):
         self.ref_button = QPushButton("Mark as reference")
         self.fill_button = QPushButton("Extend to black")
         self.fill_button.setToolTip(
-            "Move both ends of the selected cut outwards to where the picture goes black before\n"
-            "it and comes back after it, or over the silence if it does not go black.\n"
+            "Move both ends of the selected cut outwards to where the picture goes black (or white)\n"
+            "before it and comes back after it, or over the silence if it does neither.\n"
             "Scanning does this too.")
         self.fill_button.clicked.connect(self.fill_requested)
         self.add_button.clicked.connect(self.add_cut)
