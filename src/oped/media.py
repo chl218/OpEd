@@ -13,6 +13,8 @@ from typing import Callable, Literal
 
 TEXT_SUB_CODECS = {"ass", "ssa", "subrip", "webvtt", "mov_text", "text"}
 
+CHECK_EVERY = 0.2  # s between two calls of ``run``'s ``check``
+
 _KINDS = {"video", "audio", "subtitle", "attachment", "data"}
 
 
@@ -57,15 +59,19 @@ def find_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> Tools:
 
 def run(
     cmd: list[str], *, capture: bool = True, timeout: float | None = None,
-    progress: Callable[[float], None] | None = None,
+    progress: Callable[[float], None] | None = None, check: Callable[[], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
     """Run a tool to its end. Raises ``FfmpegError`` if it fails.
 
     ``progress`` (only for ffmpeg commands that do not write to stdout) is called about
-    twice a second with how many seconds of output are done. If it raises, ffmpeg is
-    stopped and the exception goes on to the caller."""
+    twice a second with how many seconds of output are done, also while there is none yet.
+    If it raises, ffmpeg is stopped and the exception goes on to the caller.
+
+    ``check`` is the same for commands whose stdout is wanted, but gets nothing."""
     if progress is not None:
         return _run_watched([str(c) for c in cmd], progress)
+    if check is not None:
+        return _run_checked([str(c) for c in cmd], check)
     kwargs: dict = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -95,10 +101,13 @@ def _run_watched(cmd: list[str],
         proc = subprocess.Popen([cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]],
                                 stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL, **kwargs)
         try:
+            done = 0.0
             for line in proc.stdout:
                 key, _, value = line.partition(b"=")
                 if key == b"out_time_us" and value.strip().isdigit():  # else "N/A"
-                    progress(int(value) / 1e6)
+                    done = int(value) / 1e6
+                elif key == b"progress":  # the last line of each report
+                    progress(done)
         except BaseException:
             proc.kill()
             raise
@@ -110,6 +119,29 @@ def _run_watched(cmd: list[str],
     if proc.returncode != 0:
         raise FfmpegError(cmd, stderr.decode("utf-8", "replace"))
     return subprocess.CompletedProcess(cmd, proc.returncode, b"", stderr)
+
+
+def _run_checked(cmd: list[str], check: Callable[[], None]) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    proc = subprocess.Popen(cmd, stdout=subprocess.PIPE, stderr=subprocess.PIPE,
+                            stdin=subprocess.DEVNULL, **kwargs)
+    try:
+        while True:
+            check()
+            try:
+                out, err = proc.communicate(timeout=CHECK_EVERY)  # keeps what it read so far
+                break
+            except subprocess.TimeoutExpired:
+                pass
+    except BaseException:
+        proc.kill()
+        proc.communicate()
+        raise
+    if proc.returncode != 0:
+        raise FfmpegError(cmd, err.decode("utf-8", "replace"))
+    return subprocess.CompletedProcess(cmd, proc.returncode, out, err)
 
 
 @dataclass(frozen=True)

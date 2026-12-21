@@ -481,7 +481,7 @@ def test_scan_selected_without_a_reference_looks_in_all_open_episodes(qtbot, tmp
     searched, seen = [], []
     monkeypatch.setattr(main_window, "make_feature_source", lambda *a: lambda name: None)
     monkeypatch.setattr(main_window, "reference_candidates",
-                        lambda view, feats: searched.extend(view.episodes) or [(ref, 4)])
+                        lambda view, feats, **k: searched.extend(view.episodes) or [(ref, 4)])
     monkeypatch.setattr(main_window, "confirm_candidates", lambda *a: [ref])
     monkeypatch.setattr(main_window, "scan", lambda *a, files=None, **k: seen.append(files))
     window.action_scan_selected.trigger()

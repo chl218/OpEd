@@ -51,13 +51,17 @@ ED_TAIL = 120.0  # an ED ending at most this many seconds before the end runs to
 
 class SeasonFeatures:
     """File name -> features, via ``probe`` + ``episode_features``, memoised in memory.
-    ``duration(name)`` gives the probed duration from the same probe."""
+    ``duration(name)`` gives the probed duration from the same probe.
+
+    ``check``, if set, is called several times a second while a file is read, and may raise to
+    stop. That must not be an ``Exception``, or ``scan`` takes it for an unreadable episode."""
 
     def __init__(self, tools: Tools, season: Season, cache_dir: Path | None):
         self._tools, self._cache_dir = tools, cache_dir
         self._paths = {ep.video.name: ep.video for ep in season.episodes}
         self._infos: dict[str, object] = {}
         self._memo: dict[str, np.ndarray] = {}
+        self.check: Callable[[], None] | None = None
 
     def _info(self, name: str):
         if name not in self._infos:
@@ -66,14 +70,15 @@ class SeasonFeatures:
 
     def __call__(self, name: str) -> np.ndarray:
         if name not in self._memo:
-            self._memo[name] = episode_features(self._tools, self._info(name), self._cache_dir)
+            self._memo[name] = episode_features(self._tools, self._info(name), self._cache_dir,
+                                                self.check)
         return self._memo[name]
 
     def duration(self, name: str) -> float:
         return float(self._info(name).duration)
 
     def fill_gap(self, name: str, start: float, end: float, kind: Kind) -> tuple[float, float]:
-        return fill_gap(self._tools, self._info(name), start, end, kind)
+        return fill_gap(self._tools, self._info(name), start, end, kind, self.check)
 
 
 def make_feature_source(tools: Tools, season: Season, cache_dir: Path | None) -> SeasonFeatures:
@@ -206,13 +211,14 @@ def scan(project: Project, feats: FeatureSource,
             progress(name, (i + 1) / len(names))
 
 
-def reference_candidates(project: Project, feats: FeatureSource) -> list[tuple[Reference, int]]:
+def reference_candidates(project: Project, feats: FeatureSource,
+                         check: Callable[[], None] | None = None) -> list[tuple[Reference, int]]:
     """Unconfirmed references found by ``discover_references``, each with its support
-    (how many episodes contain it). The project is not modified."""
+    (how many episodes contain it). The project is not modified. ``check`` may raise to stop."""
     features = {name: feats(name) for name in project.episodes}
     return [(Reference(new_id(), c.kind, f"{c.kind}?", c.episode, c.start, c.end, confirmed=False),
              c.support)
-            for c in discover_references(features)]
+            for c in discover_references(features, check=check)]
 
 
 def propose_references(project: Project, feats: FeatureSource) -> list[Reference]:

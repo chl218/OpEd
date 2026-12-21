@@ -14,8 +14,9 @@ from PySide6.QtCore import QObject, QRunnable, QThreadPool, Signal
 Progress = Callable[[str, float], None]
 
 
-class Cancelled(Exception):
-    """Raised from ``progress`` once the worker's cancel event is set."""
+class Cancelled(BaseException):
+    """Raised from ``progress`` once the worker's cancel event is set. Not an ``Exception``,
+    so that code which reports a broken file and goes on does not take it for one."""
 
 
 class WorkerSignals(QObject):

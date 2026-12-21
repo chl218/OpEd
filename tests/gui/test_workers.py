@@ -1,5 +1,6 @@
 import functools
 import threading
+import time
 from pathlib import Path
 
 import pytest
@@ -92,10 +93,11 @@ def status_log(w):
 def test_scan_end_to_end_confirms_references_and_proposes_cuts(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
     fake_source(monkeypatch, lambda name: ed_feats(*REPEATING[name]))
-    offered = []
+    offered, hidden = [], []
 
     def confirm(parent, candidates, play, stop, playing_changed):
         offered.extend(candidates)
+        hidden.append(w.progress_frame.isHidden())
         op = next(ref for ref, _support in candidates if ref.kind == "OP")
         play(op)
         from dataclasses import replace
@@ -106,7 +108,9 @@ def test_scan_end_to_end_confirms_references_and_proposes_cuts(qtbot, window_wit
     w.start_scan()
     assert not w.action_scan.isEnabled() and not w.action_export.isEnabled()
     assert not w.action_open.isEnabled()
+    assert not w.progress_frame.isHidden() and w.cancel_button.isEnabled()
     qtbot.waitUntil(lambda: idle(w), timeout=20000)
+    assert w.progress_frame.isHidden() and hidden == [True]  # not while the question is open
     assert {ref.kind for ref, _ in offered} == {"OP", "ED"}
     assert all(support >= 2 for _, support in offered)
     (ref,) = p.references  # the unchecked ED candidate is not kept
@@ -115,7 +119,7 @@ def test_scan_end_to_end_confirms_references_and_proposes_cuts(qtbot, window_wit
     assert all(st.scanned for st in p.episodes.values())
     for name, st in p.episodes.items():
         assert len(st.cuts) == 1 and st.cuts[0].status == "proposed" and st.cuts[0].reference_id == ref.id
-    assert any("Scanning" in m and "%" in m for m in log)
+    assert any("Scanning" in m for m in log)
     assert w.cut_panel.isEnabled()
     qtbot.waitUntil(lambda: (Path(p.folder) / "oped-project.json").exists(), timeout=3000)
 
@@ -624,7 +628,7 @@ def test_only_an_op_can_be_exported_and_falls_back(qtbot, window_with_project, m
                         lambda parent, names, clips: offered.append(clips) or ([], list(clips)))
     name = clip_file(w.season, op)
 
-    def season_export(tools, proj, season, files, clips=(), progress=None):
+    def season_export(tools, proj, season, files, clips=(), progress=None, results=None):
         exported.append((files, list(clips)))
         return [EpisodeResult(name, "needs_fallback", "smart", "x", clip=True)]
 
@@ -656,7 +660,7 @@ def test_export_shows_a_progress_bar_with_the_time_left(qtbot, window_with_proje
     w, p = window_with_project
     gate = threading.Event()
 
-    def season_export(tools, proj, season, files, clips=(), progress=None):
+    def season_export(tools, proj, season, files, clips=(), progress=None, results=None):
         progress("E1.mkv", 1.0)
         progress("E2.mkv", 0.5)
         gate.wait(10)
@@ -774,3 +778,156 @@ def test_extend_to_black_knows_openings_from_endings(qtbot, window_with_project,
         w.cut_panel.fill_button.click()
         qtbot.waitUntil(lambda: idle(w), timeout=5000)
     assert kinds == ["OP", "ED", "ED"]  # without a reference: by which half it is in
+
+
+# ---------------------------------------------------------------- Cancel during an export
+
+def _export_waiting_in(monkeypatch, name, statuses=()):
+    """Export every episode with a fake that waits for a cancel while it is busy with ``name``."""
+    import oped.export as export_mod
+
+    started, statuses = [], dict(statuses)
+
+    def fake_episode(tools, ep, season_folder, cuts, out_dir, mode="smart", progress=None):
+        f = ep.video.name
+        started.append(f)
+        progress(0.0)
+        for _ in range(1000 if f == name else 0):
+            time.sleep(0.01)
+            progress(0.5)
+        progress(1.0)
+        return EpisodeResult(f, statuses.get(f, "trimmed"), mode, "why")
+
+    monkeypatch.setattr(export_mod, "export_episode", fake_episode)
+    monkeypatch.setattr(main_window, "export_episode", fake_episode)
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
+    return started
+
+
+def test_cancel_keeps_what_is_done_and_lists_the_rest(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    started = _export_waiting_in(monkeypatch, "E2.mkv")
+    w.start_export()
+    qtbot.waitUntil(lambda: "E2.mkv" in w.progress_label.text(), timeout=5000)
+    assert not w.progress_frame.isHidden() and w.cancel_button.isEnabled()
+    w.cancel_button.click()
+    assert not w.cancel_button.isEnabled() and "Cancelling" in w.progress_label.text()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert started == ["E1.mkv", "E2.mkv"] and w.progress_frame.isHidden()
+    text = w.summary_dialog.text()
+    assert "cancelled" in text and "1 trimmed" in text and "0 failed" in text
+    assert text.index("Not exported") < text.index("E2.mkv") < text.index("E3.mkv") and "E1.mkv" not in text
+    assert "cancelled" in w.summary_dialog.windowTitle() and w.banner_frame.isHidden()
+    # The next export is not cancelled with it.
+    _export_waiting_in(monkeypatch, None)
+    w.start_export()
+    assert w.cancel_button.isEnabled()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert "Export finished: 3 trimmed" in w.summary_dialog.text()
+
+
+def test_cancel_asks_nothing_about_a_failed_smart_cut(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    _export_waiting_in(monkeypatch, "E3.mkv", {"E1.mkv": "needs_fallback", "E2.mkv": "failed"})
+    monkeypatch.setattr(main_window, "ask_fallback", raise_(AssertionError("asked")))
+    w.start_export()
+    qtbot.waitUntil(lambda: "E3.mkv" in w.progress_label.text(), timeout=5000)
+    w.cancel_button.click()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    text = w.summary_dialog.text()
+    assert "1 failed" in text and "E2.mkv: why" in text  # a real failure is still told
+    assert text.index("Not exported") < text.index("E1.mkv") < text.index("E3.mkv")
+
+
+def test_cancel_during_the_fallback_run(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    _export_waiting_in(monkeypatch, "E2.mkv")
+    monkeypatch.setattr(main_window, "export_season", lambda *a, **k: [
+        EpisodeResult(f, "needs_fallback", "smart", "x") for f in ("E1.mkv", "E2.mkv", "E3.mkv")])
+    monkeypatch.setattr(main_window, "ask_fallback",
+                        lambda parent, f, msg: "skip" if f == "E3.mkv" else "reencode")
+    w.start_export()
+    qtbot.waitUntil(lambda: "E2.mkv" in w.progress_label.text(), timeout=5000)
+    w.cancel_button.click()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    text = w.summary_dialog.text()
+    assert "1 trimmed" in text and "0 failed" in text and "1 skipped" in text
+    assert text.index("Not exported") < text.index("E2.mkv") and "E1.mkv" not in text
+
+
+def test_a_file_that_was_just_done_when_cancelled_counts_as_done(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    import oped.export as export_mod
+
+    def fake_episode(tools, ep, season_folder, cuts, out_dir, mode="smart", progress=None):
+        progress(0.0)
+        w._cancel.set()  # pressed after the last moment it could be stopped
+        progress(1.0)
+        return EpisodeResult(ep.video.name, "trimmed", mode)
+
+    monkeypatch.setattr(export_mod, "export_episode", fake_episode)
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
+    w.start_export()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    text = w.summary_dialog.text()
+    assert "1 trimmed" in text and "E1.mkv" not in text and "E2.mkv" in text
+
+
+# ---------------------------------------------------------------- Cancel during a scan
+
+class WaitingFeats:
+    """Features that take until a cancel for the episode ``name``."""
+
+    def __init__(self, name):
+        self.name, self.check = name, lambda: None
+
+    def __call__(self, name):
+        for _ in range(1000 if name == self.name else 0):
+            time.sleep(0.01)
+            self.check()
+        return ed_feats(*REPEATING[name])
+
+
+def test_cancel_scan_keeps_the_episodes_that_are_done(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    fake_source(monkeypatch, WaitingFeats("E3.mkv"))
+    p.references.append(Reference("r", "OP", "OP 1", "E1.mkv", 30, 90))
+    kept = Cut("mine", 5, 6, "approved")
+    p.episodes["E3.mkv"].cuts = [kept]
+    w.start_scan()
+    qtbot.waitUntil(lambda: "3 of 3: E3.mkv" in w.progress_label.text(), timeout=20000)
+    w.cancel_button.click()
+    assert not w.cancel_button.isEnabled() and "Cancelling" in w.progress_label.text()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert [st.scanned for st in p.episodes.values()] == [True, True, False]
+    assert len(p.episodes["E2.mkv"].cuts) == 1 and [c.id for c in p.episodes["E3.mkv"].cuts] == ["mine"]
+    assert not any("cancel" in f.lower() for st in p.episodes.values() for f in st.flags)
+    assert "Scan cancelled: 2 of 3 episodes" in w.statusBar().currentMessage()
+    assert w.progress_frame.isHidden() and w.banner_frame.isHidden() and w.cut_panel.isEnabled()
+    fake_source(monkeypatch, lambda name: ed_feats(*REPEATING[name]))
+    w.start_scan()  # the next scan is not cancelled with it
+    qtbot.waitUntil(lambda: idle(w), timeout=20000)
+    assert all(st.scanned for st in p.episodes.values())
+
+
+def test_cancel_while_looking_for_candidates_changes_nothing(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    fake_source(monkeypatch, WaitingFeats("E2.mkv"))
+    monkeypatch.setattr(main_window, "confirm_candidates", raise_(AssertionError("asked")))
+    w.start_scan()
+    qtbot.waitUntil(lambda: "2 of 3: E2.mkv" in w.progress_label.text(), timeout=20000)
+    w.cancel_button.click()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert w.statusBar().currentMessage() == "Scan cancelled." and w.banner_frame.isHidden()
+    assert p.references == [] and not any(st.scanned for st in p.episodes.values())
+
+
+def test_cancel_too_late_to_stop_the_search_asks_nothing(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    fake_source(monkeypatch, lambda name: ed_feats(*REPEATING[name]))
+    monkeypatch.setattr(main_window, "reference_candidates",
+                        lambda *a, **k: w._cancel.set() or [(Reference("r", "OP", "OP?", "E1.mkv", 30, 90), 3)])
+    monkeypatch.setattr(main_window, "confirm_candidates", raise_(AssertionError("asked")))
+    w.start_scan()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert w.statusBar().currentMessage() == "Scan cancelled." and p.references == []

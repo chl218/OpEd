@@ -28,7 +28,9 @@ SMART_ENCODERS: dict[str, tuple[str, list[str]]] = {
 _FALLBACK_ENCODER: tuple[str, list[str]] = ("libx264", ["-crf", "16"])
 
 DURATION_TOLERANCE = 0.1
-PIECES_SHARE = 0.1  # of a smart cut's time; the rest is decoding the result to check it
+PIECES_SHARE = 0.8  # of a smart cut's time; the rest is checking the result
+CHECK_AROUND = 10.0  # s decoded on each side of a piece's edge to check a smart cut
+READ_PAST = 10.0  # s read past the end of a copied piece, for sources that store the audio ahead
 _EPS = 0.0005  # half a millisecond: frame-selection guard against float/ms rounding
 _NUDGE = 1e-5  # keeps concat seek targets at/after the intended keyframe despite rounding
 
@@ -138,7 +140,7 @@ def _first_video(info: MediaInfo):
 # ---------------------------------------------------------------- piece builders
 
 def _encode_piece(tools: Tools, src: Path, s: float, e: float, encoder: tuple[str, list[str]],
-                  pix_fmt: str, out: Path) -> None:
+                  pix_fmt: str, out: Path, report: Report | None = None) -> None:
     """Re-encode source frames with pts in [s, e) into ``out`` (timestamps start near 0)."""
     codec, args = encoder
     cmd = [
@@ -152,41 +154,47 @@ def _encode_piece(tools: Tools, src: Path, s: float, e: float, encoder: tuple[st
         cmd += ["-pix_fmt", pix_fmt]
     cmd += ["-fps_mode", "passthrough", "-an", "-sn", "-dn", "-map_metadata", "-1",
             "-map_chapters", "-1", str(out)]
-    run(cmd)
+    run(cmd, progress=_part_of(report, 0.0, 1.0, e - s))
 
 
-def _copy_piece(tools: Tools, src: Path, codec: str, k1: float, out_dts: float,
-                work: Path, out: Path) -> None:
-    """Stream-copy decode-order packets from keyframe ``k1`` up to (not incl.) dts ``out_dts``.
+def _copy_piece(tools: Tools, src: Path, codec: str, k1: float, out_dts: float | None,
+                packets: int | None, work: Path, out: Path, report: Report | None = None) -> None:
+    """Stream-copy ``packets`` packets in decode order from keyframe ``k1`` on, which is up to
+    (not incl.) dts ``out_dts``; both None for everything to the end of the file.
 
     Leading pictures that follow ``k1`` in decode order but display before it (open GOP)
     are dropped; parameter sets are repeated in-band so the piece survives being joined
     with differently-configured encoded pieces.
     """
-    # Seek target nudged up so 6-decimal rounding can never land on the previous
-    # keyframe; outpoint nudged down so rounding can never let the K2 packet through.
-    lst = _write_list(work, f"{out.stem}.txt", [(src, k1 + _NUDGE, out_dts - _EPS, None)])
+    # Seek target nudged up so 6-decimal rounding can never land on the previous keyframe.
+    # The outpoint only ends the reading: a packet of any track that is past it ends the
+    # whole file, so where the audio is stored ahead of the video it would cost the last
+    # frames. Counting the packets is what ends the piece.
+    lst = _write_list(work, f"{out.stem}.txt", [(src, k1 + _NUDGE, None if out_dts is None else out_dts + READ_PAST, None)])
     bsfs = []
     if codec in ("h264", "hevc"):
         bsfs.append(f"{codec}_mp4toannexb")
     # The first packet is K1; ffmpeg may already have shifted timestamps, so compare
     # against it rather than against zero.
-    bsfs.append("noise=drop=lt(pts\\,startpts)")
+    past_end = "" if packets is None else f"+gte(n\\,{packets})"
+    bsfs.append(f"noise=drop=lt(pts\\,startpts){past_end}")
     run([
         tools.ffmpeg, "-v", "error", "-nostdin", "-y",
         "-f", "concat", "-safe", "0", "-i", str(lst),
         "-map", "0:v:0", "-c", "copy", "-bsf:v", ",".join(bsfs),
         "-map_metadata", "-1", "-map_chapters", "-1", str(out),
-    ])
+    ], progress=report)
 
 
-def _join(tools: Tools, entries, work: Path, out: Path, maps: list[str]) -> None:
+def _join(tools: Tools, entries, work: Path, out: Path, maps: list[str],
+          report: Report | None = None) -> None:
+    """``report`` here and in ``_copy_piece`` gets the seconds written."""
     lst = _write_list(work, "join.txt", entries)
     run([
         tools.ffmpeg, "-v", "error", "-nostdin", "-y",
         "-f", "concat", "-safe", "0", "-i", str(lst),
         *maps, "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1", str(out),
-    ])
+    ], progress=report)
 
 
 # ---------------------------------------------------------------- smart cut plan
@@ -198,6 +206,7 @@ class _Piece:
     end: float            # display end (exclusive) in source time
     k1: float = 0.0       # copy: keyframe to start from
     out_dts: float = 0.0  # copy: decode-order end (dts of the next keyframe)
+    packets: int = 0      # copy: how many from the one keyframe to the other
 
 
 def _frame_end(pts_sorted: list[float], last: float, fps: float | None) -> float:
@@ -237,14 +246,15 @@ def _plan_interval(pkts: list[_Packet], pts_sorted: list[float], a: float, b: fl
     pieces = []
     if f0 < p1.pts - _EPS:
         pieces.append(_Piece("encode", f0, p1.pts))
-    pieces.append(_Piece("copy", p1.pts, m_end, k1=p1.pts, out_dts=p2.dts))
+    pieces.append(_Piece("copy", p1.pts, m_end, k1=p1.pts, out_dts=p2.dts, packets=i2 - i1))
     if m_end < end - _EPS:
         pieces.append(_Piece("encode", m_end, end))
     return pieces
 
 
 def _smart(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out: Path,
-           report: Report | None = None) -> None:
+           report: Report | None = None) -> list[_Piece]:
+    """Write the cut video and return the pieces it was joined from."""
     v = _first_video(info)
     codec, args = SMART_ENCODERS[v.codec]
     # The joined stream inherits the reorder delay (has_b_frames) of its first piece.
@@ -264,19 +274,24 @@ def _smart(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out:
     pieces = [(f"piece_{n:03d}_{m}.mkv", piece) for n, (a, b) in enumerate(keep)
               for m, piece in enumerate(_plan_interval(pkts, pts_sorted, float(a), float(b), info.fps))]
     entries = []
+    steps = len(pieces) + 1  # the join counts as one
     for i, (name, piece) in enumerate(pieces):
         path = work / name
         if piece.kind == "encode":
-            _encode_piece(tools, info.path, piece.start, piece.end, encoder, pix_fmt, path)
+            _encode_piece(tools, info.path, piece.start, piece.end, encoder, pix_fmt, path,
+                          _part_of(report, i / steps, (i + 1) / steps))
         else:
-            _copy_piece(tools, info.path, v.codec, piece.k1, piece.out_dts, work, path)
+            _copy_piece(tools, info.path, v.codec, piece.k1, piece.out_dts, piece.packets, work, path,
+                        _part_of(report, i / steps, (i + 1) / steps, piece.end - piece.start))
         st = _start_time(tools, path)
         entries.append((path, st, st + (piece.end - piece.start), None))
         if report:
-            report((i + 1) / (len(pieces) + 1))  # the join counts as one
+            report((i + 1) / steps)
     if not entries:
         raise SmartCutError("nothing to keep")
-    _join(tools, entries, work, out, ["-map", "0:v:0"])
+    _join(tools, entries, work, out, ["-map", "0:v:0"],
+          _part_of(report, 1 - 1 / steps, 1.0, sum(p.end - p.start for _, p in pieces)))
+    return [piece for _, piece in pieces]
 
 
 def snap_to_frames(tools: Tools, info: MediaInfo, keep: list[Interval]) -> list[Interval]:
@@ -300,15 +315,79 @@ def snap_to_frames(tools: Tools, info: MediaInfo, keep: list[Interval]) -> list[
     return snapped
 
 
-def _validate(tools: Tools, path: Path, expected: float, report: Report | None = None) -> None:
-    proc = run([tools.ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-f", "null", "-"],
-               progress=_part_of(report, 0.0, 1.0, expected))
-    err = proc.stderr.decode("utf-8", "replace").strip()
-    if err:
-        raise SmartCutError(f"decode check failed: {err[-500:]}")
+# ---------------------------------------------------------------- checking a smart cut
+
+def _frame_count(tools: Tools, info: MediaInfo, keep: list[Interval]) -> int:
+    """How many of the source's frames are in ``keep``."""
+    pts = sorted(p.pts for p in _video_packets(tools, info.path))
+    return sum(bisect.bisect_left(pts, b - _EPS) - bisect.bisect_left(pts, a - _EPS) for a, b in keep)
+
+
+def _check_windows(pieces: list[_Piece]) -> list[Interval]:
+    """What to decode of the joined video (its own seconds): the re-encoded pieces and
+    ``CHECK_AROUND`` on each side of every piece's edges. The rest is the source's own
+    packets."""
+    total = sum(p.end - p.start for p in pieces)
+    spans, t = [], 0.0
+    for p in pieces:
+        end = t + (p.end - p.start)
+        spans += [(t, end)] if p.kind == "encode" else [(t, t), (end, end)]
+        t = end
+    windows: list[Interval] = []
+    for a, b in spans:  # in order, and so are their starts
+        a, b = max(0.0, a - CHECK_AROUND), min(total, b + CHECK_AROUND)
+        if windows and a <= windows[-1][1]:
+            windows[-1] = (windows[-1][0], max(windows[-1][1], b))
+        else:
+            windows.append((a, b))
+    return windows
+
+
+def _decode(tools: Tools, path: Path, window: Interval | None = None,
+            progress: Report | None = None) -> tuple[int, str]:
+    """Decode ``window`` of a video, or all of it: how many frames came out, and the errors.
+    The count is only known without ``progress``, which takes over ffmpeg's output."""
+    cmd = [tools.ffmpeg, "-v", "error", "-nostdin"]
+    if progress is None:
+        cmd += ["-progress", "pipe:1", "-nostats"]
+    if window is not None:
+        cmd += ["-ss", f"{window[0]:.6f}", "-t", f"{window[1] - window[0]:.6f}"]
+    proc = run([*cmd, "-i", str(path), "-map", "0:v:0", "-fps_mode", "passthrough", "-f", "null", "-"],
+               progress=progress)
+    counts = [line[6:].strip() for line in proc.stdout.splitlines() if line.startswith(b"frame=")]
+    return int(counts[-1]) if counts else 0, proc.stderr.decode("utf-8", "replace").strip()
+
+
+def _validate(tools: Tools, path: Path, expected: float, frames: int, windows: list[Interval],
+              report: Report | None = None) -> None:
+    """Raise ``SmartCutError`` unless ``path`` is ``expected`` seconds and ``frames`` frames
+    long and decodes without errors in ``windows``."""
     got = probe(tools, path).duration
     if abs(got - expected) > DURATION_TOLERANCE:
         raise SmartCutError(f"duration {got:.3f}s, expected {expected:.3f}s")
+    pts = sorted(p.pts for p in _video_packets(tools, path))
+    if len(pts) != frames:
+        raise SmartCutError(f"{len(pts)} frames, expected {frames}")
+    whole = sum(b - a for a, b in windows)
+    done = 0.0
+    for a, b in windows:
+        there = bisect.bisect_left(pts, b) - bisect.bisect_left(pts, a)
+        try:
+            seen, err = _decode(tools, path, (a, b))
+        except FfmpegError as e:
+            seen, err = 0, e.stderr
+        if err or seen < there - 2:  # the window's edges may round to a frame less
+            # Starting in the middle can itself cause errors (references to frames before
+            # it), so only decoding from the beginning tells.
+            _, err = _decode(tools, path, None, _part_of(report, done / whole, 1.0, expected))
+            if err:
+                raise SmartCutError(f"decode check failed: {err[-500:]}")
+            break
+        done += b - a
+        if report:
+            report(done / whole)
+    if report:
+        report(1.0)
 
 
 # ---------------------------------------------------------------- fallbacks
@@ -372,15 +451,23 @@ def keyframe_intervals(tools: Tools, info: MediaInfo, keep: list[Interval]) -> l
     return [(s.pts, e.pts if e is not None else info.duration) for s, e in plan]
 
 
-def _keyframe(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out: Path) -> None:
+def _keyframe(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out: Path,
+              report: Report | None = None) -> None:
     """Snap each interval to the nearest keyframes and stream-copy whole GOPs."""
-    entries = []
-    for start, end in _keyframe_plan(tools, info, keep):
-        if end is None:
-            entries.append((info.path, start.pts + _NUDGE, None, max(info.duration - start.pts, 0.0)))
-        else:
-            entries.append((info.path, start.pts + _NUDGE, end.dts - _EPS, end.pts - start.pts))
-    _join(tools, entries, work, out, ["-map", "0:v:0"])
+    pkts = _video_packets(tools, info.path)
+    plan = _keyframe_plan(tools, info, keep)
+    steps = len(plan) + 1  # the join counts as one
+    entries, total = [], 0.0
+    for i, (start, end) in enumerate(plan):
+        path = work / f"piece_{i:03d}.mkv"
+        seconds = max((info.duration if end is None else end.pts) - start.pts, 0.0)
+        count = None if end is None else pkts.index(end) - pkts.index(start)
+        _copy_piece(tools, info.path, _first_video(info).codec, start.pts, end and end.dts, count, work,
+                    path, _part_of(report, i / steps, (i + 1) / steps, seconds))
+        st = _start_time(tools, path)
+        entries.append((path, st, None if end is None else st + seconds, None))
+        total += seconds
+    _join(tools, entries, work, out, ["-map", "0:v:0"], _part_of(report, 1 - 1 / steps, 1.0, total))
 
 
 # ---------------------------------------------------------------- public API
@@ -423,20 +510,22 @@ def cut_video(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, mo
         tmp_out = work / "video.mkv"
         if mode == "smart":
             try:
-                _smart(tools, info, keep, work, tmp_out, _part_of(report, 0.0, PIECES_SHARE))
-                _validate(tools, tmp_out, expected, _part_of(report, PIECES_SHARE, 1.0))
+                pieces = _smart(tools, info, keep, work, tmp_out, _part_of(report, 0.0, PIECES_SHARE))
+                _validate(tools, tmp_out, expected, _frame_count(tools, info, keep),
+                          _check_windows(pieces), _part_of(report, PIECES_SHARE, 1.0))
             except FfmpegError as e:
                 raise SmartCutError(str(e)) from e
         elif mode == "reencode":
             _reencode(tools, info, keep, tmp_out, report)
         else:
-            _keyframe(tools, info, keep, work, tmp_out)
+            _keyframe(tools, info, keep, work, tmp_out, report)
         return _finish(tmp_out, out)
     finally:
         shutil.rmtree(work, ignore_errors=True)
 
 
-def cut_audio(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, workdir: Path) -> Path:
+def cut_audio(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, workdir: Path,
+              report: Report | None = None) -> Path:
     """Write all audio streams, stream-copied and restricted to ``keep``, to ``out`` (.mka).
 
     The concat demuxer seeks on the video stream, so ``inpoint`` on the source would
@@ -444,6 +533,7 @@ def cut_audio(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, wo
     extracted audio-only (output-side ``-ss``/``-to`` drops packets outside it), and the
     pieces are joined with the concat demuxer. Intervals are first snapped to the video
     frame grid (``snap_to_frames``) so audio and video cut at the same instants.
+    ``report`` may raise to stop the work, as in ``cut_video``.
     """
     keep = snap_to_frames(tools, info, keep)
     if not keep:
@@ -452,6 +542,7 @@ def cut_audio(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, wo
     work = Path(tempfile.mkdtemp(prefix="oped_cut_", dir=workdir))
     try:
         entries = []
+        steps = len(keep) + 1  # the join counts as one
         for n, (a, b) in enumerate(keep):
             piece = work / f"audio_{n:03d}.mka"
             run([
@@ -460,10 +551,11 @@ def cut_audio(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, wo
                 "-ss", f"{a:.6f}", "-to", f"{b:.6f}",
                 "-map", "0:a", "-c", "copy", "-map_metadata", "-1", "-map_chapters", "-1",
                 str(piece),
-            ])
+            ], progress=_part_of(report, n / steps, (n + 1) / steps, b))  # source time: -copyts
             entries.append((piece, 0.0, float(b - a), None))
         tmp_out = work / "audio.mka"
-        _join(tools, entries, work, tmp_out, ["-map", "0:a"])
+        _join(tools, entries, work, tmp_out, ["-map", "0:a"],
+              _part_of(report, 1 - 1 / steps, 1.0, sum(b - a for a, b in keep)))
         return _finish(tmp_out, out)
     finally:
         shutil.rmtree(work, ignore_errors=True)

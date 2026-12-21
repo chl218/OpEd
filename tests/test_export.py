@@ -433,23 +433,28 @@ def test_progress_moves_while_the_video_is_cut_and_checked(tools, tmp_path, monk
                        mode, calls.append)
     assert r.status == "trimmed", r.message
     assert calls == sorted(calls) and calls[0] == 0 and calls[-1] == 1
-    done = [0.1 + 0.9 * x for x in (0.25, 0.5, 0.75)] if mode == "smart" else [0.25, 0.5, 0.75]
-    for x in done:  # of the 20 s that are kept
+    if mode == "smart":  # after each piece, and in the check
+        assert len({c for c in calls if 0.02 < c < 0.02 + 0.75 * cutter.PIECES_SHARE}) >= 3, calls
+        assert any(c == pytest.approx(0.77) for c in calls), calls
+        return
+    for x in (0.25, 0.5, 0.75):  # of the 20 s that are kept
         assert any(c == pytest.approx(0.02 + 0.9 * x, abs=0.001) for c in calls), (x, calls)
 
 
-def test_stopping_during_the_video_leaves_nothing(tools, tmp_path):
+@pytest.mark.parametrize("mode", ["smart", "keyframe"])
+@pytest.mark.parametrize("at", [0.03, 0.3, 0.8, 0.9])  # the first piece, later, the audio, the mux
+def test_stopping_an_episode_leaves_nothing(tools, tmp_path, at, mode):
     season_dir, season = build(tools, tmp_path)
 
     class Stop(Exception):
         pass
 
     def progress(x):
-        if x > 0.3:
+        if x > at:
             raise Stop
 
     with pytest.raises(Stop):
-        export_episode(tools, season.episodes[0], season_dir, [(10, 20)], output_folder(season_dir), progress=progress)
+        export_episode(tools, season.episodes[0], season_dir, [(10, 20)], output_folder(season_dir), mode, progress)
     assert list(output_folder(season_dir).iterdir()) == []
 
 
@@ -464,4 +469,21 @@ def test_work_estimate_knows_what_takes_long(tmp_path):
     clip = Clip("OP 1", "E1.mkv", 1, 2)
     est = work_estimate(project, season, ["E1.mkv", "E2.mkv", "gone.mkv"], [clip])
     assert list(est) == ["E1.mkv", "E2.mkv", "gone.mkv", clip_file(season, clip)]
-    assert est["E1.mkv"] > 5 * est["E2.mkv"] > 0 and est["E1.mkv"] > 5 * est[clip_file(season, clip)] > 0
+    assert est["E1.mkv"] > 5 * est["E2.mkv"] > 0 and est["E1.mkv"] > 2 * est[clip_file(season, clip)] > 0
+
+
+def test_results_so_far_are_there_when_a_season_export_is_stopped(tools, tmp_path):
+    season_dir = tmp_path / "S"
+    season_dir.mkdir()
+    for n in ("E1.mkv", "E2.mkv"):
+        (season_dir / n).write_bytes(b"x")
+    season = discover(season_dir)
+
+    def progress(name, x):
+        if name == "E2.mkv":
+            raise KeyboardInterrupt
+
+    results = []
+    with pytest.raises(KeyboardInterrupt):
+        export_season(tools, load_project(season), season, ["E1.mkv", "E2.mkv"], progress=progress, results=results)
+    assert [(r.file, r.status) for r in results] == [("E1.mkv", "copied")]

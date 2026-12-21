@@ -21,7 +21,7 @@ from typing import Literal
 
 import numpy as np
 
-from .fingerprint import SAMPLE_RATE
+from .fingerprint import SAMPLE_RATE, Check
 from .media import MediaInfo, Tools, run
 
 Span = tuple[float, float]
@@ -59,7 +59,8 @@ def quiet_reach(db: np.ndarray) -> int:
     return best[1]
 
 
-def _levels(tools: Tools, info: MediaInfo, start: float, end: float) -> np.ndarray:
+def _levels(tools: Tools, info: MediaInfo, start: float, end: float,
+            check: Check | None) -> np.ndarray:
     """dB per HOP of the main audio track, from ``start`` to ``end``."""
     stream = info.primary_audio()
     if stream is None or end - start < HOP:
@@ -68,14 +69,14 @@ def _levels(tools: Tools, info: MediaInfo, start: float, end: float) -> np.ndarr
         tools.ffmpeg, "-v", "error", "-nostdin", "-ss", f"{start:.3f}", "-t", f"{end - start:.3f}",
         "-i", str(info.path), "-map", f"0:{stream.index}", "-ac", "1", "-ar", str(SAMPLE_RATE),
         "-f", "f32le", "-",
-    ]).stdout
+    ], check=check).stdout
     n = round(SAMPLE_RATE * HOP)
     pcm = np.frombuffer(data[:len(data) // (4 * n) * (4 * n)], dtype="<f4").reshape(-1, n)
     return 20 * np.log10(np.sqrt((pcm.astype(np.float64) ** 2).mean(axis=1)) + _FLOOR)
 
 
-def _blank(tools: Tools, info: MediaInfo, start: float,
-           end: float) -> tuple[list[Span], list[Span], list[Span]]:
+def _blank(tools: Tools, info: MediaInfo, start: float, end: float,
+           check: Check | None) -> tuple[list[Span], list[Span], list[Span]]:
     """When the picture is blank, dark, and a card, between ``start`` and ``end``."""
     if info.video() is None or end - start < HOP:
         return [], [], []
@@ -90,7 +91,7 @@ def _blank(tools: Tools, info: MediaInfo, start: float,
         tools.ffmpeg, "-v", "info", "-nostdin", "-nostats", "-copyts", "-ss", f"{start:.3f}",
         "-to", f"{end:.3f}", "-i", str(info.path), "-map", "0:v:0", "-vf", ",".join(filters),
         "-f", "null", "-",
-    ]).stderr.decode("utf-8", "replace")
+    ], check=check).stderr.decode("utf-8", "replace")
     found: list[list[Span]] = [[] for _ in filters]  # ffmpeg numbers the filters in its log
     for which, a, b in re.findall(
             r"blackdetect_(\d+)\b.*?black_start:([\d.]+) black_end:([\d.]+)", err):
@@ -116,14 +117,14 @@ def _trimmed(span: Span, clean: list[Span]) -> Span:
 
 
 def fill_gap(tools: Tools, info: MediaInfo, start: float, end: float,
-             kind: Literal["OP", "ED"]) -> Span:
+             kind: Literal["OP", "ED"], check: Check | None = None) -> Span:
     """``start`` and ``end`` moved outwards to the edge of the blank picture, else the silence,
     next to them, if there is any; never inwards. Raises ``FfmpegError`` if the file cannot
     be read."""
     inside = min(INSIDE, (end - start) / 2)
 
     lo, hi = max(0.0, start - REACH), start + inside
-    blank, dark, cards = _blank(tools, info, lo, hi)
+    blank, dark, cards = _blank(tools, info, lo, hi, check)
 
     def blank_before(t: float) -> float | None:
         # the nearest one; one that begins inside the cut only says that it is there already
@@ -140,7 +141,7 @@ def fill_gap(tools: Tools, info: MediaInfo, start: float, end: float,
     if new_start is None and card < start:
         new_start = card
     if new_start is None:
-        silence = quiet_reach(_levels(tools, info, lo, hi)[::-1]) * HOP
+        silence = quiet_reach(_levels(tools, info, lo, hi, check)[::-1]) * HOP
         new_start = hi - silence if silence else start
         if new_start < start:
             before = blank_before(new_start)
@@ -148,7 +149,7 @@ def fill_gap(tools: Tools, info: MediaInfo, start: float, end: float,
     new_start = min(start, new_start if new_start >= 2 * HOP else 0.0)
 
     lo, hi = end - inside, min(info.duration, end + REACH)
-    blank, _dark, cards = _blank(tools, info, lo, hi)
+    blank, _dark, cards = _blank(tools, info, lo, hi, check)
 
     def blank_after(t: float) -> float | None:
         near = [(b <= t, a, b) for a, b in blank if a <= t + SEARCH and b >= t - inside]
@@ -159,7 +160,7 @@ def fill_gap(tools: Tools, info: MediaInfo, start: float, end: float,
     if new_end is None and card > end:
         new_end = card
     if new_end is None:
-        silence = quiet_reach(_levels(tools, info, lo, hi)) * HOP
+        silence = quiet_reach(_levels(tools, info, lo, hi, check)) * HOP
         new_end = lo + silence if silence else end
         if new_end > end:
             after = blank_after(new_end)

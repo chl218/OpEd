@@ -256,18 +256,26 @@ def _trim(tools: Tools, video_file: Path, sidecars: list[tuple[Path, Path]], cut
             sides.append((tmp, dst))
         report(0.02)
 
-        # Nearly all of the time goes here
+        # Most of the time goes here, and nearly all of it if the video is re-encoded
+        share = 0.75 if mode == "smart" else 0.9
         video = cut_video(tools, info, keep, work / "v.mkv", mode, work,
-                          lambda x: report(0.02 + 0.9 * x))
-        report(0.94)
-        audio = cut_audio(tools, info, keep, work / "a.mka", work) if info.audio() else None
-        report(0.96)
+                          lambda x: report(0.02 + share * x))
+
+        def rest(x: float) -> None:
+            report(0.02 + share + (0.98 - share) * x)
+
+        rest(0.0)
+        audio = (cut_audio(tools, info, keep, work / "a.mka", work, lambda x: rest(0.5 * x))
+                 if info.audio() else None)
+        rest(0.5)
         sub_ext = ".mp4" if info.container == "mp4" else ".mkv"
         subs = retime_embedded_subs(info, tm, work / f"subs{sub_ext}")
         meta = write_ffmetadata(info.chapters, tm, work / "chapters.ffmeta") if info.chapters else None
-        report(0.97)
+        rest(0.6)
 
-        _mux(tools, info, video, audio, subs, meta, part, final.suffix.lower(), work, title)
+        seconds = sum(b - a for a, b in keep)
+        _mux(tools, info, video, audio, subs, meta, part, final.suffix.lower(), work, title,
+             lambda s: rest(0.6 + 0.35 * min(1.0, s / seconds)))
         # The video first: it is the file most likely to be locked (open in a player).
         # If a later replace fails, the message names what was already updated.
         done: list[str] = []
@@ -294,7 +302,8 @@ def _trim(tools: Tools, video_file: Path, sidecars: list[tuple[Path, Path]], cut
 
 
 def _mux(tools: Tools, info: MediaInfo, video: Path, audio: Path | None, subs: Path | None,
-         meta: Path | None, part: Path, ext: str, work: Path, title: str | None = None) -> None:
+         meta: Path | None, part: Path, ext: str, work: Path, title: str | None = None,
+         progress: Callable[[float], None] | None = None) -> None:
     fmt = _FORMATS.get(ext, "matroska")
     v = info.video()
     # Cover art: matroskadec exposes image attachments, and MP4 its covr atom, as
@@ -349,7 +358,7 @@ def _mux(tools: Tools, info: MediaInfo, video: Path, audio: Path | None, subs: P
     if fmt in _FASTSTART:
         cmd += ["-movflags", "+faststart"]
     cmd += ["-f", fmt, str(part)]
-    run(cmd)
+    run(cmd, progress=progress)
 
 
 def _extract_picture(tools: Tools, src: Path, pic: StreamInfo, out: Path) -> Path:
@@ -364,16 +373,19 @@ def _extract_picture(tools: Tools, src: Path, pic: StreamInfo, out: Path) -> Pat
 def export_season(tools: Tools, project: Project, season: Season, files: list[str],
                   modes: dict[str, Mode] | None = None,
                   progress: Callable[[str, float], None] | None = None,
-                  clips: Sequence[Clip] = ()) -> list[EpisodeResult]:
+                  clips: Sequence[Clip] = (),
+                  results: list[EpisodeResult] | None = None) -> list[EpisodeResult]:
     """Export ``files``, then ``clips``, into the output folder. The overwrite check is the
-    caller's job. ``progress`` gets a file's name (``clip_file`` for a clip) and 0 to 1."""
+    caller's job. ``progress`` gets a file's name (``clip_file`` for a clip) and 0 to 1, and
+    may raise to stop. ``results`` is filled as the files finish, so the caller then still has
+    those."""
     modes = modes or {}
     out_dir = output_folder(season.folder)
     out_dir.mkdir(parents=True, exist_ok=True)
     for d in season.font_dirs:
         shutil.copytree(d, _out_path(d, season.folder, out_dir), dirs_exist_ok=True)
     by_name = {ep.video.name: ep for ep in season.episodes}
-    results = []
+    results = [] if results is None else results
     for f in files:
         ep = by_name.get(f)
         if ep is None:
@@ -393,8 +405,8 @@ def work_estimate(project: Project, season: Season, files: list[str],
                   clips: Sequence[Clip] = ()) -> dict[str, float]:
     """How long each output takes compared with the others, in the order they are made.
 
-    Trimming takes longest by far, as the result is decoded to check it. The shares for
-    copying and clips are measured on 45 min episodes and only need to be about right."""
+    Trimming takes longest by far. A clip is as much work at its edges, but has little to
+    copy. The shares are measured on 45 min episodes and only need to be about right."""
     sizes = {}
     for ep in season.episodes:
         try:
@@ -402,5 +414,5 @@ def work_estimate(project: Project, season: Season, files: list[str],
         except OSError:
             pass
     work = {f: sizes.get(f, 0.0) * (1.0 if project.approved_intervals(f) else 0.03) for f in files}
-    work.update({clip_file(season, c): sizes.get(c.video, 0.0) * 0.1 for c in clips})
+    work.update({clip_file(season, c): sizes.get(c.video, 0.0) * 0.4 for c in clips})
     return work

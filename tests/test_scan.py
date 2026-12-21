@@ -5,7 +5,8 @@ import numpy as np
 import pytest
 
 import oped.scan as scan_mod
-from fixtures import episode, episode_with
+from fixtures import episode, episode_with, make_color_video
+from oped.discovery import discover
 from oped.fingerprint import features_from_pcm
 from oped.matching import Match
 from oped.project import Cut, EpisodeState, Project, Reference, confidence_level
@@ -183,7 +184,7 @@ def test_make_feature_source_memoises(monkeypatch, tmp_path):
     calls = []
     monkeypatch.setattr(scan_mod, "probe", lambda tools, path: ("info", Path(path).name))
     monkeypatch.setattr(scan_mod, "episode_features",
-                        lambda tools, info, cache: calls.append(info) or np.zeros((3, 12)))
+                        lambda tools, info, cache, check=None: calls.append(info) or np.zeros((3, 12)))
 
     class Ep:
         def __init__(self, n):
@@ -305,7 +306,7 @@ def test_make_feature_source_reports_probed_duration(monkeypatch, tmp_path):
 
     probes = []
     monkeypatch.setattr(scan_mod, "probe", lambda tools, path: probes.append(path) or Info())
-    monkeypatch.setattr(scan_mod, "episode_features", lambda tools, info, cache: np.zeros((3, 12)))
+    monkeypatch.setattr(scan_mod, "episode_features", lambda tools, info, cache, check=None: np.zeros((3, 12)))
 
     class Ep:
         video = tmp_path / "a.mkv"
@@ -409,3 +410,39 @@ def test_scan_keeps_the_match_when_the_gaps_cannot_be_read():
 
     scan(p, fs.__getitem__, fill=broken)
     assert len(p.episodes["E2.mkv"].cuts) == 1 and p.episodes["E2.mkv"].flags == []
+
+
+class Stop(BaseException):
+    """Like the GUI's ``Cancelled``: not an ``Exception``, which would become a flag."""
+
+
+def test_a_stop_inside_an_episode_keeps_the_finished_ones():
+    p = project_with(["E1.mkv", "E2.mkv", "E3.mkv"])
+    p.references.append(Reference("r", "OP", "OP 1", "E1.mkv", 1, 5))
+
+    def feats(name):
+        if name == "E2.mkv":
+            raise Stop
+        return np.zeros((100, 12), np.float32)
+
+    with pytest.raises(Stop):
+        scan(p, feats)
+    assert [st.scanned for st in p.episodes.values()] == [True, False, False]
+    assert p.episodes["E2.mkv"].flags == [] and p.episodes["E2.mkv"].cuts == []
+
+
+def test_season_features_can_be_stopped_while_decoding(tools, tmp_path):
+    make_color_video(tools, tmp_path / "E1.mkv", [("red", 5)])
+    feats = make_feature_source(tools, discover(tmp_path), None)
+
+    def stop():
+        raise Stop
+
+    feats.check = stop
+    with pytest.raises(Stop):
+        feats("E1.mkv")
+    feats.check = lambda: None
+    assert len(feats("E1.mkv")) == pytest.approx(50, abs=2)  # nothing half-done was remembered
+    feats.check = stop
+    with pytest.raises(Stop):
+        feats.fill_gap("E1.mkv", 1, 3, "OP")

@@ -55,7 +55,7 @@ from .player import PLAY_TEXT, STOP_TEXT, Player
 from .section import Section
 from .thumb_loader import ThumbLoader
 from .timeline_bar import tick_label
-from .workers import Worker
+from .workers import Cancelled, Worker
 
 AUTOSAVE_MS = 500
 TOOL_CHECK_TIMEOUT = 5.0
@@ -302,13 +302,26 @@ def open_url(path: Path) -> None:
     QDesktopServices.openUrl(QUrl.fromLocalFile(str(path)))
 
 
-def summarize(results: list[EpisodeResult], skipped: set[str]) -> str:
+def _until_done(progress):
+    """``progress`` for an export, except that a file that is done does not stop the work: a
+    cancel then waits for the next one to begin, so the result of this one is not lost."""
+    def report(name: str, frac: float) -> None:
+        try:
+            progress(name, frac)
+        except Cancelled:
+            if frac < 1:
+                raise
+    return report
+
+
+def summarize(results: list[EpisodeResult], skipped: set[str], cancelled: Sequence[str] = ()) -> str:
+    """``cancelled``: the files that were not exported because the user cancelled."""
     trimmed = [r for r in results if r.status == "trimmed" and not r.clip]
     clips = [r for r in results if r.status == "trimmed" and r.clip]
     copied = [r for r in results if r.status == "copied"]
     failed = [r for r in results if r.status not in ("trimmed", "copied") and r.file not in skipped]
     skip = [r.file for r in results if r.file in skipped]
-    lines = [f"Export finished: {len(trimmed)} trimmed, {len(copied)} copied unchanged, "
+    lines = [f"Export {'cancelled' if cancelled else 'finished'}: {len(trimmed)} trimmed, {len(copied)} copied unchanged, "
              f"{len(failed)} failed, {len(skip)} skipped."]
     if clips:
         lines += ["", f"Saved {len(clips)} OP/ED video{'s' if len(clips) != 1 else ''}:"]
@@ -317,6 +330,8 @@ def summarize(results: list[EpisodeResult], skipped: set[str]) -> str:
         lines += ["", "Failed:"] + [f"  {r.file}: {r.message or r.status}" for r in failed]
     if skip:
         lines += ["", "Skipped:"] + [f"  {f}" for f in skip]
+    if cancelled:
+        lines += ["", "Not exported:"] + [f"  {f}" for f in cancelled]
     return "\n".join(lines)
 
 
@@ -364,9 +379,10 @@ class MainWindow(QMainWindow):
         self._feats = None
         self._export_ctx: dict = {}
         self._scan_files: list[str] | None = None  # what the running scan covers, None for all
+        self._scan_run: tuple[Project, list[str], int] | None = None  # its project, done, total
         self._save_failed = False  # the last save failed: the project has unsaved changes
         self._closed = False  # set once the window closed; late worker signals are ignored
-        self._cancel = threading.Event()
+        self._cancel = threading.Event()  # of the running worker
         self.summary_dialog: QMessageBox | None = None
         self.open_output_button: QPushButton | None = None
 
@@ -389,7 +405,7 @@ class MainWindow(QMainWindow):
         self.banner_frame.setStyleSheet("background: #fff3cd; color: #533f03;")
         self.banner_frame.hide()
 
-        # Export progress, at the bottom
+        # Scan and export progress, at the bottom
         self._progress: Progress | None = None
         self.progress_label = QLabel()
         self.progress_label.setTextFormat(Qt.PlainText)
@@ -397,12 +413,17 @@ class MainWindow(QMainWindow):
         self.time_left_label = QLabel()
         self.progress_bar = QProgressBar()
         self.progress_bar.setRange(0, PROGRESS_STEPS)
+        self.cancel_button = QPushButton("Cancel")
+        self.cancel_button.setToolTip("Stop. Episodes that are already done are kept.")
+        self.cancel_button.setFocusPolicy(Qt.NoFocus)  # Space plays the video
+        self.cancel_button.clicked.connect(self.cancel_work)
         self.progress_frame = QWidget()
         grid = QGridLayout(self.progress_frame)
         grid.setContentsMargins(0, 0, 0, 0)
         grid.addWidget(self.progress_label, 0, 0)
         grid.addWidget(self.time_left_label, 0, 1)
         grid.addWidget(self.progress_bar, 1, 0, 1, 2)
+        grid.addWidget(self.cancel_button, 0, 2, 2, 1)
         grid.setColumnStretch(0, 1)
         self.progress_frame.hide()
         self._time_left_timer = QTimer(self)
@@ -903,6 +924,7 @@ class MainWindow(QMainWindow):
         self._progress = Progress(work)
         self.progress_bar.setValue(0)
         self.progress_label.setText(self._busy + "…")
+        self.cancel_button.setEnabled(True)
         self._show_time_left()
         self._time_left_timer.start()
         self.progress_frame.show()
@@ -911,6 +933,23 @@ class MainWindow(QMainWindow):
         self._progress = None
         self._time_left_timer.stop()
         self.progress_frame.hide()
+
+    def cancel_work(self) -> None:
+        """Stop the running scan or export: ffmpeg is stopped at once, any other step is
+        finished first."""
+        if self._progress is None:
+            return
+        self._cancel.set()
+        self.cancel_button.setEnabled(False)
+        self._time_left_timer.stop()
+        self.time_left_label.clear()
+        self.progress_label.setText("Cancelling…")
+        self.statusBar().showMessage("Cancelling…")
+
+    def _check_cancelled(self) -> None:
+        """For a worker, during steps that report no progress."""
+        if self._cancel.is_set():
+            raise Cancelled("cancelled")
 
     def _show_time_left(self) -> None:
         if self._progress is not None:
@@ -921,6 +960,7 @@ class MainWindow(QMainWindow):
         self._update_banner()
 
     def _start_worker(self, fn, on_finished, failure_prefix: str, on_failed=None) -> None:
+        self._cancel = threading.Event()
         worker = Worker(fn, self._cancel)
         worker.signals.progress.connect(self._on_worker_progress)
         worker.signals.finished.connect(on_finished)
@@ -930,15 +970,13 @@ class MainWindow(QMainWindow):
         worker.start()
 
     def _on_worker_progress(self, name: str, frac: float) -> None:
-        if self._closed:  # quit while running: no dialogs, no widget updates
+        if self._closed or self._cancel.is_set():  # no widget updates
             return
         if self._progress is not None:
             self._progress.update(name, frac)
             self.progress_bar.setValue(round(self._progress.fraction * PROGRESS_STEPS))
             self.progress_label.setText(
                 f"{self._busy} {self._progress.position(name)} of {self._progress.total}: {name}")
-        elif self._busy:
-            self.statusBar().showMessage(f"{self._busy} {name} — {round(frac * 100)}%")
 
     def _on_worker_failed(self, msg: str) -> None:
         if self._closed:  # quit while running: no dialogs, no widget updates
@@ -983,26 +1021,43 @@ class MainWindow(QMainWindow):
         view = Project(self.project.folder, [], {n: self.project.episodes[n] for n in names})
 
         def find(progress):
-            done = [0]
+            feats.check = self._check_cancelled
 
             def named(name: str):
+                progress(name, 0.0)
                 try:
                     f = feats(name)
                 except Exception as e:  # noqa: BLE001 - name the episode that broke the search
                     reason = e.args[0] if isinstance(e, KeyError) and e.args else e
                     raise RuntimeError(f"could not read {name}: {reason}") from e
-                done[0] += 1
-                progress(name, done[0] / len(names))
+                progress(name, 1.0)
                 return f
 
-            return reference_candidates(view, named)
+            return reference_candidates(view, named, check=self._check_cancelled)
 
+        self._scan_run = None
         self._set_busy("Looking for the opening/ending:")
-        self._start_worker(find, self._on_candidates, "Looking for the opening/ending failed")
+        self._start_progress(self._scan_work(names))
+        self._start_worker(find, self._on_candidates, "Looking for the opening/ending failed",
+                           self._on_scan_failed)
+
+    def _scan_work(self, names: list[str]) -> dict[str, float]:
+        """How long each episode takes compared with the others: reading it is most of it."""
+        sizes = {}
+        for ep in self._folder_season.episodes:
+            try:
+                sizes[ep.video.name] = ep.video.stat().st_size
+            except OSError:
+                pass
+        return {n: float(max(1, sizes.get(n, 1))) for n in names}
 
     def _on_candidates(self, candidates) -> None:
         if self._closed:  # quit while running: no dialogs, no widget updates
             return
+        if self._cancel.is_set():  # too late to stop it, but ask nothing more
+            self._on_scan_failed("")
+            return
+        self._stop_progress()  # not while the question below is open
         if not candidates:
             self._set_busy("")
             self.statusBar().clearMessage()
@@ -1045,18 +1100,31 @@ class MainWindow(QMainWindow):
     def _run_scan(self) -> None:
         snapshot = copy.deepcopy(self.project)
         feats, files = self._feats, self._scan_files
+        names = [n for n in snapshot.episodes if files is None or n in files]  # in scan's order
+        done: list[str] = []
 
         def work(progress):
-            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None), files=files,
+            feats.check = self._check_cancelled
+
+            def report(name: str, _frac: float) -> None:
+                done.append(name)
+                progress(name, 1.0)
+                if len(done) < len(names):
+                    progress(names[len(done)], 0.0)
+
+            if names:
+                progress(names[0], 0.0)
+            scan(snapshot, feats, report, duration=getattr(feats, "duration", None), files=files,
                  fill=getattr(feats, "fill_gap", None))
             return snapshot
 
+        self._scan_run = (snapshot, done, len(names))
         self._set_busy("Scanning")
-        self._start_worker(work, self._on_scanned, "Scan failed")
+        self._start_progress(self._scan_work(names))
+        self._start_worker(work, self._on_scanned, "Scan failed", self._on_scan_failed)
 
-    def _on_scanned(self, scanned: Project) -> None:
-        if self._closed:  # quit while running: no dialogs, no widget updates
-            return
+    def _take_scan(self, scanned: Project) -> None:
+        """Copy the scan's results into the live project."""
         for name, st in scanned.episodes.items():
             live = self.project.episodes.get(name)
             if live is not None:
@@ -1064,6 +1132,25 @@ class MainWindow(QMainWindow):
         self._set_busy("")
         self._refresh_views()
         self.mark_dirty()
+
+    def _on_scan_failed(self, msg: str) -> None:
+        if self._closed or not self._cancel.is_set():
+            self._on_worker_failed(msg)
+            return
+        text = "Scan cancelled."
+        if self._scan_run is not None:
+            # scan() changes an episode only once it is done with it, so the others are as before
+            snapshot, done, total = self._scan_run
+            if done:
+                self._take_scan(snapshot)
+            text = f"Scan cancelled: {len(done)} of {total} episodes scanned."
+        self._set_busy("")
+        self.statusBar().showMessage(text, 10000)
+
+    def _on_scanned(self, scanned: Project) -> None:
+        if self._closed:  # quit while running: no dialogs, no widget updates
+            return
+        self._take_scan(scanned)
         files = self._scan_files
         done = [st for name, st in scanned.episodes.items() if files is None or name in files]
         flagged = sum(1 for st in done if st.flags)
@@ -1139,23 +1226,34 @@ class MainWindow(QMainWindow):
         self._set_task_notice("")
         snapshot = copy.deepcopy(self.project)
         tools, season = self.tools, self.season
+        results: list[EpisodeResult] = []  # filled as files finish: a cancel keeps those
+        by_file = {clip_file(season, c): c for c in clips}
         self._export_ctx = {"tools": tools, "season": season, "project": snapshot,
-                            "out_dir": out_dir, "results": [], "skipped": set(),
-                            "clips": {clip_file(season, c): c for c in clips}}
+                            "out_dir": out_dir, "results": results, "skipped": set(),
+                            "clips": by_file, "names": [*files, *by_file]}
 
         def work(progress):
-            return export_season(tools, snapshot, season, list(files), progress=progress,
-                                 clips=clips)
+            return export_season(tools, snapshot, season, list(files), progress=_until_done(progress),
+                                 clips=clips, results=results)
 
         self._set_busy("Exporting")
         self._start_progress(work_estimate(snapshot, season, files, clips))
-        self._start_worker(work, self._on_exported, "Export failed")
+        self._start_worker(work, self._on_exported, "Export failed", self._on_export_failed)
+
+    def _on_export_failed(self, msg: str) -> None:
+        if not self._closed and self._cancel.is_set():
+            self._finish_export()
+        else:
+            self._on_worker_failed(msg)
 
     def _on_exported(self, results) -> None:
         if self._closed:  # quit while running: no dialogs, no widget updates
             return
         ctx = self._export_ctx
         ctx["results"] = list(results)
+        if self._cancel.is_set():  # too late to stop it, but ask nothing more
+            self._finish_export()
+            return
         self._stop_progress()  # not while the questions below are open
         reruns: dict[str, str] = {}
         for r in ctx["results"]:
@@ -1176,6 +1274,7 @@ class MainWindow(QMainWindow):
         out: dict[str, EpisodeResult] = {}
 
         def work(progress):
+            progress = _until_done(progress)
             for f, mode in reruns.items():
                 if f in clips:
                     out[f] = export_clip(tools, clips[f], season, out_dir, mode,
@@ -1209,6 +1308,9 @@ class MainWindow(QMainWindow):
         if self._closed:  # quit while running: no dialogs, no widget updates
             return
         ctx = self._export_ctx
+        if self._cancel.is_set():
+            self._on_reexported(ctx["rerun_results"])
+            return
         reruns, done = ctx.get("reruns", {}), ctx.get("rerun_results", {})
         ctx["results"] = [
             done.get(r.file) or EpisodeResult(r.file, "failed", reruns[r.file],
@@ -1219,15 +1321,21 @@ class MainWindow(QMainWindow):
     def _finish_export(self) -> None:
         ctx = self._export_ctx
         results, skipped = ctx["results"], ctx["skipped"]
+        cancelled: list[str] = []
+        if self._cancel.is_set():
+            # A failed smart cut is not a result here: its question was not asked or not carried out.
+            results = [r for r in results if r.status != "needs_fallback" or r.file in skipped]
+            there = {r.file for r in results}
+            cancelled = [f for f in ctx["names"] if f not in there]
         self._set_busy("")
-        text = summarize(results, skipped)
+        text = summarize(results, skipped, cancelled)
         self.statusBar().showMessage(text.splitlines()[0], 15000)
         failed = [r for r in results if r.status not in ("trimmed", "copied") and r.file not in skipped]
         if failed:
             self._set_task_notice(
                 f"Export: {len(failed)} file{'s' if len(failed) != 1 else ''} failed (see the summary).")
         box = QMessageBox(self)
-        box.setWindowTitle("Export finished")
+        box.setWindowTitle("Export cancelled" if cancelled else "Export finished")
         box.setText(text)
         out_dir = ctx["out_dir"]
         button = box.addButton("Open output folder", QMessageBox.ActionRole)

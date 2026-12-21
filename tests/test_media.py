@@ -1,9 +1,10 @@
 import shutil
+import time
 
 import pytest
 
 from fixtures import dominant_freq, frame_color, make_color_video
-from oped.media import ToolsMissing, find_tools, keyframes, probe
+from oped.media import ToolsMissing, find_tools, keyframes, probe, run
 
 
 def test_find_tools_missing_gives_install_hint(monkeypatch):
@@ -72,3 +73,29 @@ def test_run_reports_ffmpeg_progress_and_can_be_stopped(tools, tmp_path):
 
     with pytest.raises(FfmpegError, match="nope.mkv"):
         run([tools.ffmpeg, "-v", "error", "-i", str(tmp_path / "nope.mkv"), "-f", "null", "-"], progress=seen.append)
+
+
+def test_run_can_be_stopped_before_there_is_any_output(tools):
+    """An encoder can think for a while before its first frame."""
+    with pytest.raises(ZeroDivisionError):
+        run([tools.ffmpeg, "-v", "error", "-re", "-f", "lavfi", "-i", "testsrc=d=5", "-vf", "select=0",
+             "-f", "null", "-"], progress=lambda s: 1 / 0)
+
+
+class Stop(BaseException):
+    pass
+
+
+def test_run_can_be_stopped_by_a_check_and_still_gives_the_output(tools):
+    cmd = [tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=d=60:r=12000", "-f", "s16le", "-"]
+    calls = []
+    out = run(cmd, check=lambda: calls.append(1)).stdout
+    assert calls and len(out) == 60 * 12000 * 2
+
+    def stop():
+        raise Stop
+
+    begun = time.monotonic()
+    with pytest.raises(Stop):
+        run([*cmd[:3], "-re", *cmd[3:]], check=stop)  # would take 60 s
+    assert time.monotonic() - begun < 5

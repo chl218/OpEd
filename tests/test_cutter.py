@@ -2,8 +2,10 @@ import shutil
 import subprocess
 from pathlib import Path
 
+import av
 import pytest
 
+import oped.cutter as cutter
 from fixtures import color_switch as _color_switch, dominant_freq, frame_color, make_color_video
 from fixtures import tone_switch as _tone_switch
 from oped.cutter import SmartCutError, _stream_field, concat_list, cut_audio, cut_video, keyframe_intervals, snap_to_frames
@@ -78,8 +80,6 @@ def test_no_stray_temp_files(tools, tmp_path, monkeypatch):
     cut_audio(tools, info, [(0, 5.0), (15.0, 30)], out_dir / "a.mka", work)
     assert sorted(p.name for p in out_dir.iterdir()) == ["a.mka", "v.mkv"]
     assert list(work.iterdir()) == []
-
-    import oped.cutter as cutter
 
     def broken_validate(*args, **kwargs):
         raise SmartCutError("injected")
@@ -162,3 +162,109 @@ def test_ten_bit_av1_stays_ten_bit_av1(tools, tmp_path, mode):
     assert _stream_field(tools, v, "codec_name") == "av1"
     assert _stream_field(tools, v, "pix_fmt") == "yuv420p10le"
     assert frame_color(tools, v, 4.9)[0] > 200 and frame_color(tools, v, 5.06)[1] > 100
+
+
+# ---------------------------------------------------------------- checking a smart cut
+
+def test_check_windows_cover_encoded_pieces_and_every_edge():
+    def piece(kind, seconds):
+        return cutter._Piece(kind, 1000.0, 1000.0 + seconds)  # source times do not matter
+
+    pieces = [piece("copy", 100), piece("encode", 30), piece("copy", 300), piece("copy", 50)]
+    assert cutter._check_windows(pieces) == [(0, 10), (90, 140), (420, 440), (470, 480)]
+    assert cutter._check_windows([piece("encode", 3), piece("copy", 12)]) == [(0, 15)]
+
+
+def _spoiled(tools, tmp_path, bsf):
+    """A 30 s, 24 fps video of 720 frames with ``bsf`` applied to its packets."""
+    src = make_color_video(tools, tmp_path / "src.mkv", COLORS)
+    out = tmp_path / "spoiled.mkv"
+    run([tools.ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(src), "-map", "0:v:0",
+         "-c", "copy", "-bsf:v", bsf, str(out)])
+    return out
+
+
+def test_check_finds_damage_in_its_windows(tools, tmp_path):
+    bad = _spoiled(tools, tmp_path, "noise=amount=if(between(n\\,480\\,500)\\,2\\,0)")  # 20 s to 21 s
+    with pytest.raises(SmartCutError, match="decode check"):
+        cutter._validate(tools, bad, 30.0, 720, [(15.0, 25.0)])
+    cutter._validate(tools, bad, 30.0, 720, [(0.0, 10.0)])  # the accepted limit
+
+
+def test_check_finds_missing_frames_outside_its_windows(tools, tmp_path):
+    short = _spoiled(tools, tmp_path, "noise=drop=between(n\\,480\\,500)")
+    assert abs(probe(tools, short).duration - 30) < 0.1  # the length alone does not give it away
+    with pytest.raises(SmartCutError, match="699 frames, expected 720"):
+        cutter._validate(tools, short, 30.0, 720, [(0.0, 10.0)])
+
+
+@pytest.mark.parametrize("seen", [(240, "reference missing"), (0, "")])
+def test_a_suspicious_window_is_settled_by_the_whole_video(tools, tmp_path, monkeypatch, seen):
+    src = make_color_video(tools, tmp_path / "w.mkv", COLORS)
+    calls = []
+
+    def decode(tools, path, window=None, progress=None):
+        calls.append(window)
+        return seen if window else (720, "")
+
+    monkeypatch.setattr(cutter, "_decode", decode)
+    cutter._validate(tools, src, 30.0, 720, [(0.0, 10.0), (20.0, 30.0)])
+    assert calls == [(0.0, 10.0), None]
+
+
+def test_smart_cut_decodes_only_around_the_cuts(tools, tmp_path, monkeypatch):
+    src = make_color_video(tools, tmp_path / "p.mkv", COLORS)
+    monkeypatch.setattr(cutter, "CHECK_AROUND", 1.0)
+    windows, decode = [], cutter._decode
+
+    def spy(tools, path, window=None, progress=None):
+        windows.append(window)
+        return decode(tools, path, window, progress)
+
+    monkeypatch.setattr(cutter, "_decode", spy)
+    done = []
+    cut_video(tools, probe(tools, src), [(0, 5.0), (15.0, 30)], tmp_path / "v.mkv", "smart", tmp_path,
+              done.append)
+    assert None not in windows and sum(b - a for a, b in windows) < 10
+    assert done == sorted(done) and done[-1] == pytest.approx(1.0)
+
+
+def _audio_ahead(src, out, ahead):
+    """Remux ``src`` with every audio packet stored ``ahead`` seconds before the video of its
+    time, as some releases have it. The timestamps stay the same."""
+    with av.open(str(src)) as i, av.open(str(out), "w", options={
+            "max_interleave_delta": "1", "avoid_negative_ts": "disabled"}) as o:
+        streams = {s.index: o.add_stream_from_template(s) for s in i.streams}
+        packets = [p for p in i.demux() if p.size]
+        unset = [p for p in packets if p.dts is None]  # the first ones, if there are B-frames
+        for n, p in enumerate(unset):
+            p.dts = n - len(unset)
+        packets.sort(key=lambda p: float(p.dts * p.time_base) - (ahead if p.stream.type == "audio" else 0))
+        for p in packets:
+            p.stream = streams[p.stream.index]
+            o.mux(p)
+
+
+@pytest.mark.parametrize("vopts", [("-bf", "0"), ("-bf", "2")])
+def test_copied_part_keeps_its_last_frames_when_the_audio_is_stored_ahead(tools, tmp_path, vopts):
+    plain = make_color_video(tools, tmp_path / "plain.mkv", COLORS, vopts=vopts)
+    src = tmp_path / "ahead.mkv"
+    _audio_ahead(plain, src, 0.5)
+    keep = [(0, 5.0), (15.0, 25.0)]
+    v = cut_video(tools, probe(tools, src), keep, tmp_path / "v.mkv", "smart", tmp_path)
+    assert cutter._decode(tools, v)[0] == 15 * 24
+    pts = sorted(p.pts for p in cutter._video_packets(tools, v))
+    assert max(b - a for a, b in zip(pts, pts[1:])) < 0.05  # no gap at a join
+
+
+@pytest.mark.parametrize("vopts", [("-bf", "0"), ("-bf", "2")])
+def test_keyframe_mode_keeps_the_last_frames_when_the_audio_is_stored_ahead(tools, tmp_path, vopts):
+    plain = make_color_video(tools, tmp_path / "plain.mkv", COLORS, vopts=vopts)  # keyframes every 2 s
+    src = tmp_path / "ahead.mkv"
+    _audio_ahead(plain, src, 0.5)
+    info = probe(tools, src)
+    keep = [(0, 4.2), (15.8, 24.2), (27.8, 30)]  # the last one runs to the end of the file
+    v = cut_video(tools, info, keep, tmp_path / "v.mkv", "keyframe", tmp_path)
+    assert cutter._decode(tools, v) == ((4 + 8 + 2) * 24, "")
+    pts = sorted(p.pts for p in cutter._video_packets(tools, v))
+    assert max(b - a for a, b in zip(pts, pts[1:])) < 0.05  # no gap at a join

@@ -370,13 +370,16 @@ def _refine(fa: np.ndarray, fb: np.ndarray, s: int, e: int, fps: float):
 
 
 def discover_references(features: dict[str, np.ndarray], fps: float = FPS,
-                        min_len: float = 30.0) -> list[Candidate]:
+                        min_len: float = 30.0,
+                        check: Callable[[], None] | None = None) -> list[Candidate]:
     names = list(features)
     feats = {k: np.asarray(v, dtype=np.float64) for k, v in features.items()}
     n_eps = len(names)
     need = max(2, math.ceil(0.5 * n_eps))
     found: list[tuple[Candidate, np.ndarray]] = []
     for ka, kb in zip(names, names[1:]):
+        if check is not None:
+            check()  # may raise to stop the search
         for kind, s, e in _pair_candidates(feats[ka], feats[kb], fps, min_len):
             ref = feats[ka][s:e]
             support = 0
