@@ -1500,3 +1500,57 @@ def test_marker_has_a_tick_and_lights_up_under_the_mouse(qtbot):
     assert _pixel(bar, 251.5, 40) == lime != plain
     QApplication.sendEvent(bar, QEvent(QEvent.Leave))
     assert _pixel(bar, 251.5, 40) == plain
+
+# ---------------------------------------------------------------- frames line up with the cut
+
+def _load_missing(bar, first):
+    """Give the bar what it lacks: red up to ``first``, blue from there on."""
+    times = bar.missing_frames()
+    for t in times:
+        bar.add_frame(t, _solid("red" if t < first else "blue"))
+    return times
+
+
+def test_zoomed_frames_begin_where_the_cut_begins(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.zoom_button.click()
+    assert 200 in _load_missing(bar, 200) and bar.missing_frames() == []
+    film = bar._filmstrip()  # without the cut drawn over it
+    r = film.devicePixelRatio()
+    colors = [film.toImage().pixelColor(round((bar._x(200) + dx) * r), 20) for dx in (-3, 3)]
+    assert colors == [QColor("red"), QColor("blue")]
+    width = BAR_HEIGHT * 16 / 9
+    times = sorted(bar._tile_times())
+    assert [round(b - a, 1) for a, b in zip(times, times[1:])] == [round(width * 0.14, 1)] * (len(times) - 1)
+
+
+def test_zoomed_frames_follow_a_changed_or_other_cut(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300), Cut("b", 250, 330)])
+    pn.zoom_button.click()
+    _load_missing(bar, 200)
+    before = bar._tile_times()
+    _drag(bar, bar._x(200) + 1, bar._x(210) + 1, release=False)
+    assert bar._tile_times() == before  # nothing jumps under the mouse
+    _mouse(bar, QEvent.MouseButtonRelease, bar._x(210) + 1)
+    start = p.episodes["E1.mkv"].cuts[0].start
+    wanted = []
+    bar.frames_wanted.connect(wanted.append)
+    assert any(t == pytest.approx(start, abs=0.001) for t in bar.missing_frames())
+    qtbot.waitUntil(lambda: bool(wanted), timeout=2000)
+    pn.select(1)
+    assert 250 in bar.missing_frames()
+
+
+def test_zoomed_frames_at_the_edges_of_the_file(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 3, 90), Cut("b", 910, 1000)])
+    for i in (0, 1):
+        pn.select(i)
+        pn.zoom_button.click()
+        assert all(0 <= t < 1000 for t in bar._tile_times())
+        assert p.episodes["E1.mkv"].cuts[i].start in bar._tile_times()
+
+
+def test_zoom_to_a_long_cut_lines_up_too(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 123, 600)])  # hardly zoomed in
+    pn.zoom_button.click()
+    assert 123 in bar.missing_frames()

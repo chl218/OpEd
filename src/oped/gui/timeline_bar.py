@@ -27,6 +27,7 @@ ZOOM_STEP = 1.25  # per notch of the mouse wheel
 SCROLL_STEP = 0.1  # of what is shown, per notch
 FOLLOW_MARGIN = 0.1  # where the marker lands when the view follows playback
 FRAMES_DELAY_MS = 250  # wait until the zooming stops before loading frames
+LAST_FRAME = 0.2  # s before the end of the file; later there may be no frame to load
 MAX_FRAMES = 200  # extra ones kept for zoomed-in views, about 90 KB each
 STATUS_COLORS = {
     "proposed": QColor("#f5b83d"),
@@ -85,6 +86,7 @@ class Timeline(QWidget):
                         "Ctrl + mouse wheel zooms; the wheel alone then moves along.")
         self.duration = 0.0
         self._start = self._end = 0.0  # the part shown
+        self._anchor = 0.0  # where a picture begins when zoomed in: the selected cut's start
         self._frames_timer = QTimer(self)
         self._frames_timer.setSingleShot(True)
         self._frames_timer.setInterval(FRAMES_DELAY_MS)
@@ -116,6 +118,7 @@ class Timeline(QWidget):
             if c.end <= self._start or c.start >= self._end:  # out of view: bring it in
                 half = (self._end - self._start) / 2
                 self.set_view((c.start + c.end) / 2 - half, (c.start + c.end) / 2 + half)
+        self._line_up()
         self.update()
 
     def set_marker(self, t: float | None) -> None:
@@ -313,68 +316,82 @@ class Timeline(QWidget):
     def frame_count(self) -> int:
         return len(self._frames)
 
-    def _tiles(self) -> tuple[float, int, list[tuple[float, int]]]:
-        """How the pictures are laid out: the width of one, into how many equal parts of the
-        episode the frames are taken from, and per picture in view its x and its part.
+    def _line_up(self) -> None:
+        """Start the pictures of a zoomed-in view at the selected cut. Not while something is
+        dragged: they would run along under the mouse."""
+        if self._part is None:
+            chosen = 0 <= self.selected < len(self.cuts)
+            anchor = self.cuts[self.selected].start if chosen else 0.0
+            if anchor != self._anchor:
+                self._anchor = anchor
+                self._frames_timer.start()
 
-        The layout belongs to the episode, not to the view, so moving along slides it."""
-        whole = self.width() * self.duration / (self._end - self._start)
+    def _tiles(self) -> tuple[float, list[tuple[float, float]]]:
+        """How the pictures are laid out: the width of one, and per picture in view its x
+        and the time of its frame.
+
+        With the whole episode shown, they are spread evenly over it and use the BASE_FRAMES.
+        Zoomed in, each shows the frame at its left edge and one begins where the selected
+        cut does. Either way moving along slides them."""
         first = next(iter(self._frames.values()), None)
         shape = 16 / 9 if first is None else first.width() / max(1, first.height())
-        count = max(1, round(whole / (BAR_HEIGHT * shape)))
-        parts = BASE_FRAMES
-        while parts < count:
-            parts *= 2
-        tile = whole / count
-        offset = self._start / self.duration * whole
-        shown = range(int(offset / tile), min(count, math.ceil((offset + self.width()) / tile)))
-        return tile, parts, [(i * tile - offset, int((i + 0.5) / count * parts)) for i in shown]
+        w, tile = self.width(), BAR_HEIGHT * shape
+        if not self.zoomed():
+            count = max(1, round(w / tile))
+            return w / count, [
+                (i * w / count,
+                 frame_time(int((i + 0.5) / count * BASE_FRAMES), BASE_FRAMES, self.duration))
+                for i in range(count)]
+        secs = tile * (self._end - self._start) / w
+        times = [self._anchor + i * secs
+                 for i in range(math.floor((self._start - self._anchor) / secs),
+                                math.ceil((self._end - self._anchor) / secs))]
+        last = self.duration - LAST_FRAME
+        return tile, [(self._x(t), round(min(max(0.0, t), last), 3)) for t in times]
+
+    def _tile_times(self) -> list[float]:
+        return [t for _x, t in self._tiles()[1]]
 
     def missing_frames(self) -> list[float]:
         """The frames a zoomed-in view needs and lacks, from its middle outwards. The
         BASE_FRAMES of the whole episode are loaded without being asked for."""
-        if self.duration <= 0 or self.width() <= 0:
-            return []
-        _tile, parts, shown = self._tiles()
-        if parts == BASE_FRAMES:
+        if self.width() <= 0 or not self.zoomed():
             return []
         middle = (self._start + self._end) / 2
-        times = {frame_time(part, parts, self.duration) for _x, part in shown}
-        return sorted(times - self._frames.keys(), key=lambda t: abs(t - middle))
+        return sorted(set(self._tile_times()) - self._frames.keys(), key=lambda t: abs(t - middle))
 
     def _ask_frames(self) -> None:
         times = self.missing_frames()
         if times:
             self.frames_wanted.emit(times)
 
-    def _picture(self, part: int, parts: int) -> tuple[QImage | None, bool]:
-        """The frame for a part, and whether it is the right one or only stands in."""
-        near = (part, part - 1, part + 1) if parts == BASE_FRAMES else (part,)
-        for i in near:
-            img = self._frames.get(frame_time(i, parts, self.duration))
-            if img is not None:
-                return img, True
-        if parts == BASE_FRAMES or not self._frames:
-            return None, False
-        t = frame_time(part, parts, self.duration)
-        return self._frames[min(self._frames, key=lambda f: abs(f - t))], False
+    def _picture(self, t: float) -> tuple[QImage | None, bool]:
+        """The frame for ``t``, and whether it is the right one or only stands in."""
+        if t in self._frames or not self._frames:
+            return self._frames.get(t), True
+        near = min(self._frames, key=lambda f: abs(f - t))
+        if self.zoomed():
+            return self._frames[near], False
+        # one of its neighbours will do until it arrives, or if it cannot be read
+        close = abs(near - t) < 1.5 * self.duration / BASE_FRAMES
+        return (self._frames[near] if close else None), True
 
     def _filmstrip(self) -> QPixmap:
         """The frames side by side, kept until one arrives or the view changes: the marker
         repaints the bar many times a second."""
         w, ratio = self.width(), self.devicePixelRatioF()
-        key = (w, ratio, self.duration, self._start, self._end)
+        key = (w, ratio, self.duration, self._start, self._end, self._anchor)
         if self._film is not None and self._film_key == key:
             return self._film
         film = QPixmap(max(1, round(w * ratio)), round(BAR_HEIGHT * ratio))
         film.setDevicePixelRatio(ratio)
         film.fill(TRACK_COLOR)
         if self._frames and self.duration > 0:
-            tile, parts, shown = self._tiles()
+            tile, shown = self._tiles()
             p = QPainter(film)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            for x, part in shown:
-                img, right = self._picture(part, parts)
+            for x, t in shown:
+                img, right = self._picture(t)
                 if img is None:
                     continue
                 # fill the tile, cropping what does not fit

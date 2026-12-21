@@ -126,4 +126,6 @@ Sixth round, 2026-12-21:
 
 - **The marker goes before a cut under it.** Within 5 px of its line, or on the small tick at
   its top, the mouse lights it up and grabs it, also over the selected cut. Grabbing does not
-  move it. An end of the cut that the marker covers can be grabbed further out on both sides.
+  move it. An end of the cut that the marker covers can be grabbed further out on both sides.- **Pictures line up with the cut.** Zoomed in, each picture shows the frame at its left edge
+  and one begins at the selected cut's start; they are loaded again when that start changes
+  (after a drag, not during it) or another cut is selected.
