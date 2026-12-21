@@ -5,10 +5,11 @@ import json
 import shutil
 import subprocess
 import sys
+import tempfile
 from dataclasses import dataclass
 from fractions import Fraction
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 TEXT_SUB_CODECS = {"ass", "ssa", "subrip", "webvtt", "mov_text", "text"}
 
@@ -55,8 +56,16 @@ def find_tools(ffmpeg: str | None = None, ffprobe: str | None = None) -> Tools:
 
 
 def run(
-    cmd: list[str], *, capture: bool = True, timeout: float | None = None
+    cmd: list[str], *, capture: bool = True, timeout: float | None = None,
+    progress: Callable[[float], None] | None = None,
 ) -> subprocess.CompletedProcess[bytes]:
+    """Run a tool to its end. Raises ``FfmpegError`` if it fails.
+
+    ``progress`` (only for ffmpeg commands that do not write to stdout) is called about
+    twice a second with how many seconds of output are done. If it raises, ffmpeg is
+    stopped and the exception goes on to the caller."""
+    if progress is not None:
+        return _run_watched([str(c) for c in cmd], progress)
     kwargs: dict = {}
     if sys.platform == "win32":
         kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
@@ -75,6 +84,32 @@ def run(
         err = proc.stderr.decode("utf-8", "replace") if proc.stderr else ""
         raise FfmpegError(cmd, err)
     return proc
+
+
+def _run_watched(cmd: list[str],
+                 progress: Callable[[float], None]) -> subprocess.CompletedProcess[bytes]:
+    kwargs: dict = {}
+    if sys.platform == "win32":
+        kwargs["creationflags"] = subprocess.CREATE_NO_WINDOW
+    with tempfile.TemporaryFile() as err:  # a second pipe could fill up while we read the first
+        proc = subprocess.Popen([cmd[0], "-progress", "pipe:1", "-nostats", *cmd[1:]],
+                                stdout=subprocess.PIPE, stderr=err, stdin=subprocess.DEVNULL, **kwargs)
+        try:
+            for line in proc.stdout:
+                key, _, value = line.partition(b"=")
+                if key == b"out_time_us" and value.strip().isdigit():  # else "N/A"
+                    progress(int(value) / 1e6)
+        except BaseException:
+            proc.kill()
+            raise
+        finally:
+            proc.stdout.close()
+            proc.wait()
+        err.seek(0)
+        stderr = err.read()
+    if proc.returncode != 0:
+        raise FfmpegError(cmd, stderr.decode("utf-8", "replace"))
+    return subprocess.CompletedProcess(cmd, proc.returncode, b"", stderr)
 
 
 @dataclass(frozen=True)

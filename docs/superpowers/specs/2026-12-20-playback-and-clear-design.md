@@ -129,3 +129,11 @@ Sixth round, 2026-12-21:
   move it. An end of the cut that the marker covers can be grabbed further out on both sides.- **Pictures line up with the cut.** Zoomed in, each picture shows the frame at its left edge
   and one begins at the selected cut's start; they are loaded again when that start changes
   (after a drag, not during it) or another cut is selected.
+Seventh round, 2026-12-21:
+
+- **An OP/ED as its own video.** The export popup lists each reference that has an approved
+  cut in an open episode, once, preferring the reference's own cut. A clip is the episode with
+  everything else cut away, titled with its label, in `<Season> (trimmed)/OP and ED/`.
+- **Export progress.** One bar for all files, weighted by how long each takes, with the time
+  left estimated from the pace of the last 30 s. Most of a smart cut is decoding the result to
+  check it, so ffmpeg's own progress is read there and while re-encoding.

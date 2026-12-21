@@ -9,7 +9,7 @@ import shutil
 import threading
 import time
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Sequence
 
 import platformdirs
 
@@ -30,7 +30,9 @@ from PySide6.QtWidgets import (
     QMainWindow,
     QMenu,
     QMessageBox,
+    QProgressBar,
     QPushButton,
+    QSizePolicy,
     QSplitter,
     QToolBar,
     QToolButton,
@@ -39,10 +41,11 @@ from PySide6.QtWidgets import (
 )
 
 from ..discovery import VIDEO_EXTS, Season, discover
-from ..export import (EpisodeResult, OutputFolderError, existing_outputs, export_episode,
-                      export_season, output_folder)
+from ..export import (Clip, EpisodeResult, OutputFolderError, clip_file, existing_outputs, export_clip,
+                      export_episode, export_season, op_ed_clips, output_folder, work_estimate)
 from ..fingerprint import default_cache_dir
 from ..media import Tools, ToolsMissing, find_tools, probe, run
+from ..progress import Progress, time_left_text
 from ..project import (EpisodeState, Project, Reference, confidence_level, load_project,
                        local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
@@ -51,6 +54,7 @@ from .episode_list import EpisodeList, StatusList
 from .player import PLAY_TEXT, STOP_TEXT, Player
 from .section import Section
 from .thumb_loader import ThumbLoader
+from .timeline_bar import tick_label
 from .workers import Worker
 
 AUTOSAVE_MS = 500
@@ -58,6 +62,7 @@ TOOL_CHECK_TIMEOUT = 5.0
 NO_CANDIDATES_MESSAGE = ("No repeating opening/ending found — mark one by hand: select an "
                          "episode, Ctrl+N and choose OP or ED, then Scan.")
 OVERWRITE_LIST_MAX = 10
+PROGRESS_STEPS = 1000  # of the progress bar
 # Shortcuts that only navigate or play; everything else edits cuts and is blocked while busy.
 _SAFE_WHILE_BUSY = {"Space", "Esc", "Tab", "Up", "Down", "PageUp", "PageDown"}
 FALLBACK_CHOICES = (
@@ -174,17 +179,21 @@ def confirm_candidates(parent, candidates: list[tuple[Reference, int]],
 
 
 class EpisodePickDialog(QDialog):
-    def __init__(self, parent, names: list[str]):
+    def __init__(self, parent, names: list[str], clips: Sequence[Clip] = ()):
         super().__init__(parent)
-        self.setWindowTitle("Export episodes")
+        self.setWindowTitle("Export")
+        self.resize(620, 480)  # room for long file names
+        self._clips = list(clips)
         col = QVBoxLayout(self)
         col.addWidget(QLabel("Episodes to export:"))
-        self.list = QListWidget()
-        for n in names:
-            item = QListWidgetItem(n)
-            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
-            item.setCheckState(Qt.Checked)
-            self.list.addItem(item)
+        self.list = self._checklist(names)
+        self.clip_list = self._checklist([
+            f"{c.label}  ({tick_label(c.start)} – {tick_label(c.end)} of {c.video})" for c in clips])
+        self.clip_list.setMaximumHeight(110)
+        self.clip_list.setVisible(bool(clips))
+        self.clip_label = QLabel(
+            "Openings and endings to save as their own videos:" if clips else
+            "To also save an opening or ending as its own video, approve its cut first.")
         self.select_all_button = QPushButton("Select all")
         self.deselect_all_button = QPushButton("Deselect all")
         self.select_all_button.clicked.connect(lambda: self._check_all(Qt.Checked))
@@ -196,28 +205,49 @@ class EpisodePickDialog(QDialog):
         row.addStretch(1)
         col.addLayout(row)
         col.addWidget(self.list, 1)
+        col.addWidget(self.clip_label)
+        col.addWidget(self.clip_list)
         buttons = QDialogButtonBox(QDialogButtonBox.Ok | QDialogButtonBox.Cancel)
         self.export_button = buttons.button(QDialogButtonBox.Ok)
         self.export_button.setText("Export")
-        self.list.itemChanged.connect(
-            lambda _item: self.export_button.setEnabled(bool(self.selected())))
+        for w in (self.list, self.clip_list):
+            w.itemChanged.connect(lambda _item: self.export_button.setEnabled(
+                bool(self.selected() or self.selected_clips())))
         buttons.accepted.connect(self.accept)
         buttons.rejected.connect(self.reject)
         col.addWidget(buttons)
 
+    @staticmethod
+    def _checklist(texts: list[str]) -> QListWidget:
+        w = QListWidget()
+        for text in texts:
+            item = QListWidgetItem(text)
+            item.setFlags(item.flags() | Qt.ItemIsUserCheckable)
+            item.setCheckState(Qt.Checked)
+            w.addItem(item)
+        return w
+
+    @staticmethod
+    def _checked(w: QListWidget) -> list[int]:
+        return [i for i in range(w.count()) if w.item(i).checkState() == Qt.Checked]
+
     def _check_all(self, state: Qt.CheckState) -> None:
-        for i in range(self.list.count()):
-            self.list.item(i).setCheckState(state)
+        for w in (self.list, self.clip_list):
+            for i in range(w.count()):
+                w.item(i).setCheckState(state)
 
     def selected(self) -> list[str]:
-        return [self.list.item(i).text() for i in range(self.list.count())
-                if self.list.item(i).checkState() == Qt.Checked]
+        return [self.list.item(i).text() for i in self._checked(self.list)]
+
+    def selected_clips(self) -> list[Clip]:
+        return [self._clips[i] for i in self._checked(self.clip_list)]
 
 
-def confirm_export(parent, names: list[str]) -> list[str] | None:
-    """The episodes to export, or None if the user cancelled."""
-    dlg = EpisodePickDialog(parent, names)
-    return dlg.selected() if dlg.exec() == QDialog.Accepted else None
+def confirm_export(parent, names: list[str],
+                   clips: list[Clip]) -> tuple[list[str], list[Clip]] | None:
+    """The episodes and OP/ED videos to export, or None if the user cancelled."""
+    dlg = EpisodePickDialog(parent, names, clips)
+    return (dlg.selected(), dlg.selected_clips()) if dlg.exec() == QDialog.Accepted else None
 
 
 def _cuts_word(n: int) -> str:
@@ -246,7 +276,7 @@ def ask_fallback(parent, file: str, msg: str) -> str:
     """'reencode', 'keyframe' or 'skip' for an episode whose smart cut failed."""
     box = QMessageBox(parent)
     box.setWindowTitle("Smart cut failed")
-    box.setText(f"Smart cut failed for {file}:\n{msg}\n\nHow should this episode be cut?")
+    box.setText(f"Smart cut failed for {file}:\n{msg}\n\nHow should it be cut?")
     buttons = {box.addButton(text, QMessageBox.AcceptRole): key for key, text in FALLBACK_CHOICES}
     skip = next(b for b, k in buttons.items() if k == "skip")
     box.setEscapeButton(skip)
@@ -273,12 +303,16 @@ def open_url(path: Path) -> None:
 
 
 def summarize(results: list[EpisodeResult], skipped: set[str]) -> str:
-    trimmed = [r for r in results if r.status == "trimmed"]
+    trimmed = [r for r in results if r.status == "trimmed" and not r.clip]
+    clips = [r for r in results if r.status == "trimmed" and r.clip]
     copied = [r for r in results if r.status == "copied"]
     failed = [r for r in results if r.status not in ("trimmed", "copied") and r.file not in skipped]
     skip = [r.file for r in results if r.file in skipped]
     lines = [f"Export finished: {len(trimmed)} trimmed, {len(copied)} copied unchanged, "
              f"{len(failed)} failed, {len(skip)} skipped."]
+    if clips:
+        lines += ["", f"Saved {len(clips)} OP/ED video{'s' if len(clips) != 1 else ''}:"]
+        lines += [f"  {r.file}" for r in clips]
     if failed:
         lines += ["", "Failed:"] + [f"  {r.file}: {r.message or r.status}" for r in failed]
     if skip:
@@ -355,6 +389,26 @@ class MainWindow(QMainWindow):
         self.banner_frame.setStyleSheet("background: #fff3cd; color: #533f03;")
         self.banner_frame.hide()
 
+        # Export progress, at the bottom
+        self._progress: Progress | None = None
+        self.progress_label = QLabel()
+        self.progress_label.setTextFormat(Qt.PlainText)
+        self.progress_label.setSizePolicy(QSizePolicy.Ignored, QSizePolicy.Preferred)  # long names
+        self.time_left_label = QLabel()
+        self.progress_bar = QProgressBar()
+        self.progress_bar.setRange(0, PROGRESS_STEPS)
+        self.progress_frame = QWidget()
+        grid = QGridLayout(self.progress_frame)
+        grid.setContentsMargins(0, 0, 0, 0)
+        grid.addWidget(self.progress_label, 0, 0)
+        grid.addWidget(self.time_left_label, 0, 1)
+        grid.addWidget(self.progress_bar, 1, 0, 1, 2)
+        grid.setColumnStretch(0, 1)
+        self.progress_frame.hide()
+        self._time_left_timer = QTimer(self)
+        self._time_left_timer.setInterval(1000)
+        self._time_left_timer.timeout.connect(self._show_time_left)
+
         # Body
         self.episode_list = EpisodeList()
         self.episode_list.currentItemChanged.connect(self._on_current_changed)
@@ -393,6 +447,7 @@ class MainWindow(QMainWindow):
         col.setSpacing(8)
         col.addWidget(self.banner_frame)
         col.addWidget(split, 1)
+        col.addWidget(self.progress_frame)
         self.setCentralWidget(central)
 
         # Toolbar
@@ -839,6 +894,26 @@ class MainWindow(QMainWindow):
         self._update_actions()
         if text:
             self.statusBar().showMessage(text + "…")
+        else:
+            self._stop_progress()
+
+    def _start_progress(self, work: dict[str, float]) -> None:
+        """Show the progress bar for files that take ``work`` compared with each other."""
+        self._progress = Progress(work)
+        self.progress_bar.setValue(0)
+        self.progress_label.setText(self._busy + "…")
+        self._show_time_left()
+        self._time_left_timer.start()
+        self.progress_frame.show()
+
+    def _stop_progress(self) -> None:
+        self._progress = None
+        self._time_left_timer.stop()
+        self.progress_frame.hide()
+
+    def _show_time_left(self) -> None:
+        if self._progress is not None:
+            self.time_left_label.setText(time_left_text(self._progress.time_left()))
 
     def _set_task_notice(self, text: str) -> None:
         self._task_notice = text
@@ -856,7 +931,12 @@ class MainWindow(QMainWindow):
     def _on_worker_progress(self, name: str, frac: float) -> None:
         if self._closed:  # quit while running: no dialogs, no widget updates
             return
-        if self._busy:
+        if self._progress is not None:
+            self._progress.update(name, frac)
+            self.progress_bar.setValue(round(self._progress.fraction * PROGRESS_STEPS))
+            self.progress_label.setText(
+                f"{self._busy} {self._progress.position(name)} of {self._progress.total}: {name}")
+        elif self._busy:
             self.statusBar().showMessage(f"{self._busy} {name} — {round(frac * 100)}%")
 
     def _on_worker_failed(self, msg: str) -> None:
@@ -1018,26 +1098,30 @@ class MainWindow(QMainWindow):
             self._set_task_notice(str(e))
             return
         names = [ep.video.name for ep in self.season.episodes if ep.video.name in self.project.episodes]
-        files = confirm_export(self, names)
-        if not files:
+        chosen = confirm_export(self, names, op_ed_clips(self.project, names))
+        if not chosen or not any(chosen):
             return
+        files, clips = chosen
         unreviewed = sum(1 for f in files for c in self.project.episodes[f].cuts
                          if c.status == "proposed")
         if unreviewed and not confirm_unreviewed(self, unreviewed):
             return
-        existing = existing_outputs(self.season, files)
+        existing = existing_outputs(self.season, files, clips)
         if existing and not confirm_overwrite(self, [str(p.relative_to(out_dir)) for p in existing]):
             return
         self._set_task_notice("")
         snapshot = copy.deepcopy(self.project)
         tools, season = self.tools, self.season
         self._export_ctx = {"tools": tools, "season": season, "project": snapshot,
-                            "out_dir": out_dir, "results": [], "skipped": set()}
+                            "out_dir": out_dir, "results": [], "skipped": set(),
+                            "clips": {clip_file(season, c): c for c in clips}}
 
         def work(progress):
-            return export_season(tools, snapshot, season, list(files), progress=progress)
+            return export_season(tools, snapshot, season, list(files), progress=progress,
+                                 clips=clips)
 
         self._set_busy("Exporting")
+        self._start_progress(work_estimate(snapshot, season, files, clips))
         self._start_worker(work, self._on_exported, "Export failed")
 
     def _on_exported(self, results) -> None:
@@ -1045,6 +1129,7 @@ class MainWindow(QMainWindow):
             return
         ctx = self._export_ctx
         ctx["results"] = list(results)
+        self._stop_progress()  # not while the questions below are open
         reruns: dict[str, str] = {}
         for r in ctx["results"]:
             if r.status == "needs_fallback":
@@ -1058,12 +1143,17 @@ class MainWindow(QMainWindow):
             return
         tools, season, snapshot, out_dir = ctx["tools"], ctx["season"], ctx["project"], ctx["out_dir"]
         by_name = {ep.video.name: ep for ep in season.episodes}
+        clips = ctx["clips"]
 
         # Filled as episodes finish, so a worker failure keeps the results already made.
         out: dict[str, EpisodeResult] = {}
 
         def work(progress):
             for f, mode in reruns.items():
+                if f in clips:
+                    out[f] = export_clip(tools, clips[f], season, out_dir, mode,
+                                         progress=lambda x, f=f: progress(f, x))
+                    continue
                 ep = by_name.get(f)
                 if ep is None:
                     out[f] = EpisodeResult(f, "failed", mode, "episode not found in the season folder")
@@ -1075,6 +1165,9 @@ class MainWindow(QMainWindow):
 
         ctx["reruns"], ctx["rerun_results"] = dict(reruns), out
         self._set_busy("Re-exporting")
+        self._start_progress(work_estimate(
+            snapshot, season, [f for f in reruns if f not in clips],
+            [clips[f] for f in reruns if f in clips]))
         self._start_worker(work, self._on_reexported, "Export failed", self._on_reexport_failed)
 
     def _on_reexported(self, out) -> None:
@@ -1091,7 +1184,8 @@ class MainWindow(QMainWindow):
         ctx = self._export_ctx
         reruns, done = ctx.get("reruns", {}), ctx.get("rerun_results", {})
         ctx["results"] = [
-            done.get(r.file) or EpisodeResult(r.file, "failed", reruns[r.file], f"re-export failed: {msg}")
+            done.get(r.file) or EpisodeResult(r.file, "failed", reruns[r.file],
+                                              f"re-export failed: {msg}", r.clip)
             if r.file in reruns else r for r in ctx["results"]]
         self._finish_export()
 
@@ -1104,7 +1198,7 @@ class MainWindow(QMainWindow):
         failed = [r for r in results if r.status not in ("trimmed", "copied") and r.file not in skipped]
         if failed:
             self._set_task_notice(
-                f"Export: {len(failed)} episode{'s' if len(failed) != 1 else ''} failed (see the summary).")
+                f"Export: {len(failed)} file{'s' if len(failed) != 1 else ''} failed (see the summary).")
         box = QMessageBox(self)
         box.setWindowTitle("Export finished")
         box.setText(text)

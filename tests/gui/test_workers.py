@@ -9,7 +9,7 @@ from PySide6.QtWidgets import QApplication, QDialog
 
 from conftest import FakePlayer, FakeSignal, raise_
 from fixtures import episode, episode_with
-from oped.export import EpisodeResult, output_folder
+from oped.export import Clip, EpisodeResult, clip_file, output_folder
 from oped.fingerprint import features_from_pcm
 from oped.gui import cut_panel, main_window
 from oped.gui.main_window import CandidatesDialog, EpisodePickDialog, MainWindow, summarize
@@ -37,7 +37,7 @@ def test_fallback_prompt_reruns_with_chosen_mode(qtbot, window_with_project, mon
     monkeypatch.setattr(main_window, "export_season", lambda *a, **k: [EpisodeResult("E1.mkv", "needs_fallback", message="x")])
     monkeypatch.setattr(main_window, "export_episode", lambda *a, mode, **k: calls.append(mode) or EpisodeResult("E1.mkv", "trimmed", mode))
     monkeypatch.setattr(main_window, "ask_fallback", lambda parent, file, msg: "reencode")
-    monkeypatch.setattr(main_window, "confirm_export", lambda *a: ["E1.mkv"])
+    monkeypatch.setattr(main_window, "confirm_export", lambda *a: (["E1.mkv"], []))
     w.start_export(); qtbot.waitUntil(lambda: calls == ["reencode"], timeout=5000)
 
 
@@ -297,7 +297,7 @@ def test_unreviewed_warning_and_only_approved_cuts_exported(qtbot, window_with_p
     p.episodes["E1.mkv"].cuts = [Cut("a", 0, 10, "approved"), Cut("b", 20, 30, "proposed", confidence=0.9)]
     p.episodes["E2.mkv"].cuts = [Cut("c", 0, 10, "proposed", confidence=0.7)]
     p.episodes["E3.mkv"].cuts = [Cut("d", 0, 10, "proposed")]  # not selected
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: ["E1.mkv", "E2.mkv"])
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (["E1.mkv", "E2.mkv"], []))
     asked, exported = [], []
     monkeypatch.setattr(main_window, "confirm_unreviewed", lambda parent, n: asked.append(n) or False)
     monkeypatch.setattr(main_window, "export_season",
@@ -317,7 +317,7 @@ def test_overwrite_cancel_exports_nothing(qtbot, window_with_project, monkeypatc
     out.mkdir()
     for i in range(1, 4):
         (out / f"E{i}.mkv").write_bytes(b"old")
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     asked = []
     monkeypatch.setattr(main_window, "confirm_overwrite", lambda parent, names: asked.append(names) or False)
     monkeypatch.setattr(main_window, "export_season", raise_(AssertionError("exported")))
@@ -328,7 +328,7 @@ def test_overwrite_cancel_exports_nothing(qtbot, window_with_project, monkeypatc
 
 def test_cancelled_episode_selection_exports_nothing(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: None)
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: None)
     monkeypatch.setattr(main_window, "export_season", raise_(AssertionError("exported")))
     w.start_export()
     assert idle(w)
@@ -336,7 +336,7 @@ def test_cancelled_episode_selection_exports_nothing(qtbot, window_with_project,
 
 def test_skip_choice_does_not_rerun_and_summary_lists_all(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     monkeypatch.setattr(main_window, "export_season", lambda *a, **k: [
         EpisodeResult("E1.mkv", "trimmed", "smart"),
         EpisodeResult("E2.mkv", "needs_fallback", "smart", "no keyframe"),
@@ -360,7 +360,7 @@ def test_skip_choice_does_not_rerun_and_summary_lists_all(qtbot, window_with_pro
 def test_fallback_rerun_uses_same_inputs(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
     p.episodes["E2.mkv"].cuts = [Cut("a", 5, 15, "approved")]
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: ["E2.mkv"])
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (["E2.mkv"], []))
     monkeypatch.setattr(main_window, "export_season",
                         lambda *a, **k: [EpisodeResult("E2.mkv", "needs_fallback", "smart", "x")])
     monkeypatch.setattr(main_window, "ask_fallback", lambda parent, f, msg: "keyframe")
@@ -379,7 +379,7 @@ def test_fallback_rerun_uses_same_inputs(qtbot, window_with_project, monkeypatch
 
 def test_export_worker_failure_goes_to_banner(qtbot, window_with_project, monkeypatch):
     w, p = window_with_project
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     monkeypatch.setattr(main_window, "export_season", raise_(OSError("disk full")))
     w.start_export()
     qtbot.waitUntil(lambda: idle(w), timeout=5000)
@@ -454,7 +454,7 @@ def test_quit_anyway_during_export_cancels_and_shows_nothing(qtbot, window_with_
         return EpisodeResult(ep.video.name, "needs_fallback", mode, "x")
 
     monkeypatch.setattr(export_mod, "export_episode", fake_episode)
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     monkeypatch.setattr(main_window, "confirm_quit_while_busy", lambda parent, task: True)
     monkeypatch.setattr(main_window, "ask_fallback", raise_(AssertionError("dialog after close")))
     w.show()
@@ -564,7 +564,7 @@ def test_export_from_a_drive_root_is_explained_in_the_banner(qtbot, window_with_
     """S9: output_folder() has no sibling for a drive root; the slot must not traceback."""
     w, p = window_with_project
     w.season.folder = Path(Path.cwd().anchor)
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     monkeypatch.setattr(main_window, "export_season", raise_(AssertionError("exported")))
     w.start_export()
     assert "drive root" in w.banner.text()
@@ -574,7 +574,7 @@ def test_export_from_a_drive_root_is_explained_in_the_banner(qtbot, window_with_
 def test_reexport_worker_failure_still_shows_the_summary(qtbot, window_with_project, monkeypatch):
     """S8: the first-pass results are summarized even when the fallback re-run dies."""
     w, p = window_with_project
-    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names: list(names))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
     monkeypatch.setattr(main_window, "export_season", lambda *a, **k: [
         EpisodeResult("E1.mkv", "trimmed", "smart"),
         EpisodeResult("E2.mkv", "needs_fallback", "smart", "no keyframe")])
@@ -586,3 +586,119 @@ def test_reexport_worker_failure_still_shows_the_summary(qtbot, window_with_proj
     assert "1 trimmed" in text and "1 failed" in text
     assert "E2.mkv" in text and "out of memory" in text
     assert idle(w)
+
+# ---------------------------------------------------------------- OP/ED videos, progress bar
+
+def test_pick_dialog_offers_the_op_and_ed(qtbot):
+    op, ed = Clip("OP 1", "E1.mkv", 90, 180), Clip("ED 1", "E2.mkv", 1290, 1380)
+    dlg = EpisodePickDialog(None, ["E1.mkv", "E2.mkv"], [op, ed])
+    qtbot.addWidget(dlg)
+    assert dlg.selected_clips() == [op, ed]
+    text = dlg.clip_list.item(0).text()
+    assert "OP 1" in text and "E1.mkv" in text and "1:30" in text and "3:00" in text
+    dlg.deselect_all_button.click()
+    assert dlg.selected() == [] and dlg.selected_clips() == [] and not dlg.export_button.isEnabled()
+    dlg.clip_list.item(1).setCheckState(Qt.Checked)  # just the ending
+    assert dlg.selected_clips() == [ed] and dlg.export_button.isEnabled()
+    dlg.select_all_button.click()
+    assert len(dlg.selected()) == 2 and dlg.selected_clips() == [op, ed]
+
+
+def test_pick_dialog_without_an_approved_op_or_ed_says_why(qtbot):
+    dlg = EpisodePickDialog(None, ["E1.mkv"], [])
+    qtbot.addWidget(dlg)
+    assert dlg.clip_list.isHidden() and "approve" in dlg.clip_label.text().lower()
+
+
+def _with_op(p):
+    p.references.append(Reference("r", "OP", "OP 1", "E1.mkv", 30, 90))
+    p.episodes["E1.mkv"].cuts = [Cut("a", 30, 90, "approved", "r")]
+    return Clip("OP 1", "E1.mkv", 30, 90)
+
+
+def test_only_an_op_can_be_exported_and_falls_back(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    op = _with_op(p)
+    offered, exported, again = [], [], []
+    monkeypatch.setattr(main_window, "confirm_export",
+                        lambda parent, names, clips: offered.append(clips) or ([], list(clips)))
+    name = clip_file(w.season, op)
+
+    def season_export(tools, proj, season, files, clips=(), progress=None):
+        exported.append((files, list(clips)))
+        return [EpisodeResult(name, "needs_fallback", "smart", "x", clip=True)]
+
+    monkeypatch.setattr(main_window, "export_season", season_export)
+    monkeypatch.setattr(main_window, "ask_fallback", lambda parent, f, msg: "reencode")
+    monkeypatch.setattr(main_window, "export_clip", lambda tools, clip, season, out_dir, mode, progress=None:
+                        again.append((clip, mode)) or EpisodeResult(name, "trimmed", mode, clip=True))
+    w.start_export()
+    qtbot.waitUntil(lambda: w.summary_dialog is not None, timeout=5000)
+    assert offered == [[op]] and exported == [([], [op])] and again == [(op, "reencode")]
+    text = w.summary_dialog.text()
+    assert "0 trimmed" in text and "1 OP/ED video" in text
+
+
+def test_existing_op_video_is_asked_about(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    op = _with_op(p)
+    out = output_folder(p.folder) / clip_file(w.season, op)
+    out.parent.mkdir(parents=True)
+    out.write_bytes(b"old")
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: ([], clips))
+    asked = []
+    monkeypatch.setattr(main_window, "confirm_overwrite", lambda parent, names: asked.append(names) or False)
+    w.start_export()
+    assert len(asked) == 1 and asked[0][0].endswith(out.name) and idle(w)
+
+
+def test_export_shows_a_progress_bar_with_the_time_left(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    gate = threading.Event()
+
+    def season_export(tools, proj, season, files, clips=(), progress=None):
+        progress("E1.mkv", 1.0)
+        progress("E2.mkv", 0.5)
+        gate.wait(10)
+        return [EpisodeResult(f, "copied") for f in files]
+
+    monkeypatch.setattr(main_window, "work_estimate", lambda proj, season, files, clips: dict.fromkeys(files, 1.0))
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
+    monkeypatch.setattr(main_window, "export_season", season_export)
+    assert w.progress_frame.isHidden()
+    w.start_export()
+    try:
+        assert not w.progress_frame.isHidden()
+        assert "estimating" in w.time_left_label.text().lower()
+        qtbot.waitUntil(lambda: "E2.mkv" in w.progress_label.text(), timeout=5000)
+        assert w.progress_bar.value() == w.progress_bar.maximum() // 2
+        assert "2 of 3" in w.progress_label.text()
+        monkeypatch.setattr(w._progress, "time_left", lambda: 150)
+        qtbot.waitUntil(lambda: w.time_left_label.text() == "About 3 min left", timeout=3000)
+    finally:
+        gate.set()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert w.progress_frame.isHidden()
+
+
+def test_progress_bar_goes_away_when_the_export_dies(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (list(names), []))
+    monkeypatch.setattr(main_window, "export_season", raise_(OSError("disk full")))
+    w.start_export()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert w.progress_frame.isHidden()
+
+
+def test_no_progress_bar_while_the_fallback_question_is_open(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    monkeypatch.setattr(main_window, "confirm_export", lambda parent, names, clips: (["E1.mkv"], []))
+    monkeypatch.setattr(main_window, "export_season", lambda *a, **k: [EpisodeResult("E1.mkv", "needs_fallback", message="x")])
+    hidden = []
+    monkeypatch.setattr(main_window, "ask_fallback",
+                        lambda parent, f, msg: hidden.append(w.progress_frame.isHidden()) or "reencode")
+    monkeypatch.setattr(main_window, "export_episode", lambda *a, mode, **k:
+                        hidden.append(w.progress_frame.isHidden()) or EpisodeResult("E1.mkv", "trimmed", mode))
+    w.start_export()
+    qtbot.waitUntil(lambda: w.summary_dialog is not None, timeout=5000)
+    assert hidden == [True, False]

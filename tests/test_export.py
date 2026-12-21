@@ -4,13 +4,15 @@ from pathlib import Path
 import pysubs2
 import pytest
 
+import oped.cutter as cutter
 import oped.export as export
-from fixtures import color_switch, extract_sub_events, make_color_video, raise_, tone_switch, write_ass
+from fixtures import color_switch, extract_sub_events, frame_color, make_color_video, raise_, tone_switch, write_ass
 from oped.cutter import SmartCutError
 from oped.discovery import discover
-from oped.export import EpisodeResult, existing_outputs, export_episode, export_season, output_folder
+from oped.export import (CLIPS_FOLDER, Clip, EpisodeResult, clip_file, existing_outputs, export_clip,
+                         export_episode, export_season, op_ed_clips, output_folder, work_estimate)
 from oped.media import FfmpegError, probe, run
-from oped.project import Cut, load_project
+from oped.project import Cut, EpisodeState, Project, Reference, load_project
 
 FONT = Path(__file__).parent / "data" / "oped-test.ttf"
 FRAME = 1 / 24
@@ -363,3 +365,103 @@ def test_drive_root_has_no_sibling_output_folder():
     with pytest.raises(export.OutputFolderError, match="drive root"):
         output_folder(root)
     assert issubclass(export.OutputFolderError, ValueError)
+
+# ---------------------------------------------------------------- OP/ED as their own video
+
+def test_op_ed_clips_are_the_approved_ones_once_each():
+    refs = [Reference("o", "OP", "OP 1", "E1.mkv", 10, 20), Reference("e", "ED", "ED 1", "E9.mkv", 5, 9),
+            Reference("x", "OP", "OP 2", "E1.mkv", 1, 2), Reference("o2", "OP", "OP 1", "E2.mkv", 40, 50)]
+    p = Project(Path("S"), refs, {
+        "E1.mkv": EpisodeState("E1.mkv", [Cut("a", 10, 20, "approved", "o"), Cut("b", 50, 60, "proposed", "x")]),
+        "E2.mkv": EpisodeState("E2.mkv", [Cut("c", 11, 21, "approved", "o", 0.99), Cut("d", 60, 70, "approved", "e", 0.7),
+                                          Cut("m", 80, 90, "approved"), Cut("n", 40, 50, "approved", "o2")]),
+        "E3.mkv": EpisodeState("E3.mkv", [Cut("f", 61, 71, "approved", "e", 0.9)]),
+        "E9.mkv": EpisodeState("E9.mkv", [Cut("g", 5, 9, "approved", "e")])})
+    names = ["E1.mkv", "E2.mkv", "E3.mkv"]  # E9, with the ED's own cut, is not open
+    assert op_ed_clips(p, names) == [Clip("OP 1", "E1.mkv", 10, 20), Clip("ED 1", "E3.mkv", 61, 71),
+                                     Clip("OP 1 (2)", "E2.mkv", 40, 50)]
+    assert op_ed_clips(p, [*names, "E9.mkv"])[1] == Clip("ED 1", "E9.mkv", 5, 9)
+
+
+@pytest.mark.parametrize("mode", ["smart", "reencode"])
+def test_export_clip_is_just_the_opening(tools, tmp_path, mode):
+    season_dir, season = build(tools, tmp_path)
+    out_dir, calls = output_folder(season_dir), []
+    clip = Clip("OP: 1", "E1.mkv", 10, 20)
+    assert clip_file(season, clip) == f"{CLIPS_FOLDER}/Show S1 - OP_ 1.mkv"
+    r = export_clip(tools, clip, season, out_dir, mode, calls.append)
+    assert r == EpisodeResult(clip_file(season, clip), "trimmed", mode, clip=True)
+    out = out_dir / clip_file(season, clip)
+    info = probe(tools, out)
+    assert abs(info.duration - 10) < 0.1 and len(info.audio()) == 2
+    for t in (0.0, 9.9):
+        r_, g, b = frame_color(tools, out, t)
+        assert g > 90 and r_ < 60 and b < 60
+    title = run([tools.ffprobe, "-v", "error", "-show_entries", "format_tags=title", "-of",
+                 "default=nw=1:nk=1", str(out)]).stdout.decode().strip()
+    assert title == "OP: 1"  # not the episode's
+    assert [p.name for p in out_dir.iterdir()] == [CLIPS_FOLDER]  # no episode, no sidecar, no leftovers
+    assert [p.name for p in out.parent.iterdir()] == [out.name]
+    assert calls[-1] == 1.0 and calls == sorted(calls)
+
+
+def test_season_export_with_clips(tools, tmp_path):
+    season_dir, season = build(tools, tmp_path)
+    project = load_project(season)
+    clip, gone = Clip("OP 1", "E1.mkv", 10, 20), Clip("ED 1", "nope.mkv", 1, 2)
+    assert existing_outputs(season, [], [clip]) == []
+    seen = []
+    res = export_season(tools, project, season, [], clips=[clip, gone], progress=lambda f, x: seen.append((f, x)))
+    assert [(r.file, r.status, r.clip) for r in res] == [
+        (clip_file(season, clip), "trimmed", True), (clip_file(season, gone), "failed", True)]
+    assert (clip_file(season, clip), 1.0) in seen
+    assert existing_outputs(season, [], [clip]) == [output_folder(season_dir) / clip_file(season, clip)]
+
+
+@pytest.mark.parametrize("mode", ["smart", "reencode"])
+def test_progress_moves_while_the_video_is_cut_and_checked(tools, tmp_path, monkeypatch, mode):
+    season_dir, season = build(tools, tmp_path)
+    real_run, calls = cutter.run, []
+
+    def run_reporting(cmd, progress=None, **k):  # the test video is too short to report often
+        for s in (5, 10, 15) if progress else ():
+            progress(s)
+        return real_run(cmd, **k)
+
+    monkeypatch.setattr(cutter, "run", run_reporting)
+    r = export_episode(tools, season.episodes[0], season_dir, [(10, 20)], output_folder(season_dir),
+                       mode, calls.append)
+    assert r.status == "trimmed", r.message
+    assert calls == sorted(calls) and calls[0] == 0 and calls[-1] == 1
+    done = [0.1 + 0.9 * x for x in (0.25, 0.5, 0.75)] if mode == "smart" else [0.25, 0.5, 0.75]
+    for x in done:  # of the 20 s that are kept
+        assert any(c == pytest.approx(0.02 + 0.9 * x, abs=0.001) for c in calls), (x, calls)
+
+
+def test_stopping_during_the_video_leaves_nothing(tools, tmp_path):
+    season_dir, season = build(tools, tmp_path)
+
+    class Stop(Exception):
+        pass
+
+    def progress(x):
+        if x > 0.3:
+            raise Stop
+
+    with pytest.raises(Stop):
+        export_episode(tools, season.episodes[0], season_dir, [(10, 20)], output_folder(season_dir), progress=progress)
+    assert list(output_folder(season_dir).iterdir()) == []
+
+
+def test_work_estimate_knows_what_takes_long(tmp_path):
+    season_dir = tmp_path / "S"
+    season_dir.mkdir()
+    for n in ("E1.mkv", "E2.mkv"):
+        (season_dir / n).write_bytes(b"x" * 1000)
+    season = discover(season_dir)
+    project = load_project(season)
+    project.episodes["E1.mkv"].cuts = [Cut("a", 1, 2, "approved")]
+    clip = Clip("OP 1", "E1.mkv", 1, 2)
+    est = work_estimate(project, season, ["E1.mkv", "E2.mkv", "gone.mkv"], [clip])
+    assert list(est) == ["E1.mkv", "E2.mkv", "gone.mkv", clip_file(season, clip)]
+    assert est["E1.mkv"] > 5 * est["E2.mkv"] > 0 and est["E1.mkv"] > 5 * est[clip_file(season, clip)] > 0

@@ -12,12 +12,13 @@ import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Literal
+from typing import Callable, Literal
 
 from .media import FfmpegError, MediaInfo, Tools, probe, run
 from .timeline import Interval
 
 Mode = Literal["smart", "reencode", "keyframe"]
+Report = Callable[[float], None]  # called with 0.0 to 1.0
 
 SMART_ENCODERS: dict[str, tuple[str, list[str]]] = {
     "h264": ("libx264", ["-crf", "14", "-preset", "slow"]),
@@ -27,12 +28,20 @@ SMART_ENCODERS: dict[str, tuple[str, list[str]]] = {
 _FALLBACK_ENCODER: tuple[str, list[str]] = ("libx264", ["-crf", "16"])
 
 DURATION_TOLERANCE = 0.1
+PIECES_SHARE = 0.1  # of a smart cut's time; the rest is decoding the result to check it
 _EPS = 0.0005  # half a millisecond: frame-selection guard against float/ms rounding
 _NUDGE = 1e-5  # keeps concat seek targets at/after the intended keyframe despite rounding
 
 
 class SmartCutError(Exception):
     pass
+
+
+def _part_of(report: Report | None, lo: float, hi: float, seconds: float = 1.0) -> Report | None:
+    """A callback for one step of a job: takes 0 to ``seconds``, reports ``lo`` to ``hi``."""
+    if report is None:
+        return None
+    return lambda done: report(lo + (hi - lo) * min(1.0, max(0.0, done / max(seconds, 1e-6))))
 
 
 # ---------------------------------------------------------------- concat lists
@@ -234,7 +243,8 @@ def _plan_interval(pkts: list[_Packet], pts_sorted: list[float], a: float, b: fl
     return pieces
 
 
-def _smart(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out: Path) -> None:
+def _smart(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out: Path,
+           report: Report | None = None) -> None:
     v = _first_video(info)
     codec, args = SMART_ENCODERS[v.codec]
     # The joined stream inherits the reorder delay (has_b_frames) of its first piece.
@@ -251,16 +261,19 @@ def _smart(tools: Tools, info: MediaInfo, keep: list[Interval], work: Path, out:
     pkts = _video_packets(tools, info.path)
     pts_sorted = sorted(p.pts for p in pkts)
 
+    pieces = [(f"piece_{n:03d}_{m}.mkv", piece) for n, (a, b) in enumerate(keep)
+              for m, piece in enumerate(_plan_interval(pkts, pts_sorted, float(a), float(b), info.fps))]
     entries = []
-    for n, (a, b) in enumerate(keep):
-        for m, piece in enumerate(_plan_interval(pkts, pts_sorted, float(a), float(b), info.fps)):
-            path = work / f"piece_{n:03d}_{m}.mkv"
-            if piece.kind == "encode":
-                _encode_piece(tools, info.path, piece.start, piece.end, encoder, pix_fmt, path)
-            else:
-                _copy_piece(tools, info.path, v.codec, piece.k1, piece.out_dts, work, path)
-            st = _start_time(tools, path)
-            entries.append((path, st, st + (piece.end - piece.start), None))
+    for i, (name, piece) in enumerate(pieces):
+        path = work / name
+        if piece.kind == "encode":
+            _encode_piece(tools, info.path, piece.start, piece.end, encoder, pix_fmt, path)
+        else:
+            _copy_piece(tools, info.path, v.codec, piece.k1, piece.out_dts, work, path)
+        st = _start_time(tools, path)
+        entries.append((path, st, st + (piece.end - piece.start), None))
+        if report:
+            report((i + 1) / (len(pieces) + 1))  # the join counts as one
     if not entries:
         raise SmartCutError("nothing to keep")
     _join(tools, entries, work, out, ["-map", "0:v:0"])
@@ -287,8 +300,9 @@ def snap_to_frames(tools: Tools, info: MediaInfo, keep: list[Interval]) -> list[
     return snapped
 
 
-def _validate(tools: Tools, path: Path, expected: float) -> None:
-    proc = run([tools.ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-f", "null", "-"])
+def _validate(tools: Tools, path: Path, expected: float, report: Report | None = None) -> None:
+    proc = run([tools.ffmpeg, "-v", "error", "-nostdin", "-i", str(path), "-f", "null", "-"],
+               progress=_part_of(report, 0.0, 1.0, expected))
     err = proc.stderr.decode("utf-8", "replace").strip()
     if err:
         raise SmartCutError(f"decode check failed: {err[-500:]}")
@@ -299,7 +313,8 @@ def _validate(tools: Tools, path: Path, expected: float) -> None:
 
 # ---------------------------------------------------------------- fallbacks
 
-def _reencode(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path) -> None:
+def _reencode(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path,
+              report: Report | None = None) -> None:
     v = _first_video(info)
     codec, args = SMART_ENCODERS.get(v.codec, _FALLBACK_ENCODER)
     parts = []
@@ -311,7 +326,7 @@ def _reencode(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path) ->
         tools.ffmpeg, "-v", "error", "-nostdin", "-y", "-i", str(info.path),
         "-filter_complex", graph, "-map", "[v]", "-c:v", codec, *args,
         "-an", "-sn", "-dn", "-map_metadata", "-1", "-map_chapters", "-1", str(out),
-    ])
+    ], progress=_part_of(report, 0.0, 1.0, sum(b - a for a, b in keep)))
 
 
 def _keyframe_plan(tools: Tools, info: MediaInfo,
@@ -378,8 +393,10 @@ def _finish(tmp_out: Path, out: Path) -> Path:
 
 
 def cut_video(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, mode: Mode,
-              workdir: Path) -> Path:
-    """Write the first video stream, restricted to ``keep``, to ``out`` (.mkv)."""
+              workdir: Path, report: Report | None = None) -> Path:
+    """Write the first video stream, restricted to ``keep``, to ``out`` (.mkv).
+
+    ``report`` may raise to stop the work; the temporary files are then removed."""
     if mode == "smart":
         v = _first_video(info)
         if v.codec not in SMART_ENCODERS:
@@ -406,12 +423,12 @@ def cut_video(tools: Tools, info: MediaInfo, keep: list[Interval], out: Path, mo
         tmp_out = work / "video.mkv"
         if mode == "smart":
             try:
-                _smart(tools, info, keep, work, tmp_out)
-                _validate(tools, tmp_out, expected)
+                _smart(tools, info, keep, work, tmp_out, _part_of(report, 0.0, PIECES_SHARE))
+                _validate(tools, tmp_out, expected, _part_of(report, PIECES_SHARE, 1.0))
             except FfmpegError as e:
                 raise SmartCutError(str(e)) from e
         elif mode == "reencode":
-            _reencode(tools, info, keep, tmp_out)
+            _reencode(tools, info, keep, tmp_out, report)
         else:
             _keyframe(tools, info, keep, work, tmp_out)
         return _finish(tmp_out, out)

@@ -6,13 +6,15 @@ only once complete, so a half-written file never carries the final name.
 """
 from __future__ import annotations
 
+import math
 import mimetypes
 import os
+import re
 import shutil
 import tempfile
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Callable, Literal
+from typing import Callable, Literal, Sequence
 
 import av
 import pysubs2
@@ -29,6 +31,7 @@ Status = Literal["trimmed", "copied", "failed", "needs_fallback"]
 # ffmpeg muxer per output extension (the ``.part`` suffix hides it from ffmpeg).
 _FORMATS = {".mkv": "matroska", ".mka": "matroska", ".webm": "webm",
             ".mp4": "mp4", ".m4v": "mp4", ".mov": "mov"}
+CLIPS_FOLDER = "OP and ED"  # inside the output folder: at its top they would pass for episodes
 _FASTSTART = {"mp4", "mov"}
 _PIC_MIME = {"png": "image/png", "mjpeg": "image/jpeg", "bmp": "image/bmp", "webp": "image/webp",
              "gif": "image/gif"}
@@ -43,6 +46,16 @@ class EpisodeResult:
     status: Status
     mode: Mode | None = None
     message: str = ""
+    clip: bool = False  # an OP/ED on its own; ``file`` is then ``clip_file``
+
+
+@dataclass(frozen=True)
+class Clip:
+    """An opening or ending to export as its own video."""
+    label: str
+    video: str  # file name of the episode it is taken from
+    start: float
+    end: float
 
 
 class OutputFolderError(ValueError):
@@ -63,8 +76,31 @@ def _out_path(path: Path, season_folder: Path, out_dir: Path) -> Path:
     return Path(out_dir) / Path(path).relative_to(season_folder)
 
 
-def existing_outputs(season: Season, files: list[str]) -> list[Path]:
-    """Output paths (videos + sidecars) for ``files`` that already exist."""
+def op_ed_clips(project: Project, names: list[str]) -> list[Clip]:
+    """Every OP and ED once, from its approved cuts in the episodes ``names``: the one that
+    is the reference if possible, else the best match."""
+    clips: list[Clip] = []
+    for ref in project.references:
+        found = [(n, c) for n in names if n in project.episodes for c in project.episodes[n].cuts
+                 if c.status == "approved" and c.reference_id == ref.id]
+        if not found:
+            continue
+        name, cut = max(found, key=lambda nc: (nc[0] == ref.episode, nc[1].confidence or 0.0))
+        taken, label, n = {c.label for c in clips}, ref.label, 2
+        while label in taken:
+            label, n = f"{ref.label} ({n})", n + 1
+        clips.append(Clip(label, name, cut.start, cut.end))
+    return clips
+
+
+def clip_file(season: Season, clip: Clip) -> str:
+    """Where a clip goes, relative to the output folder, with ``/``."""
+    label = re.sub(r'[<>:"/\\|?*\x00-\x1f]', "_", clip.label)
+    return f"{CLIPS_FOLDER}/{Path(season.folder).name} - {label}{Path(clip.video).suffix}"
+
+
+def existing_outputs(season: Season, files: list[str], clips: Sequence[Clip] = ()) -> list[Path]:
+    """Output paths (videos + sidecars, clips) that already exist."""
     out_dir = output_folder(season.folder)
     wanted = set(files)
     found = []
@@ -75,7 +111,7 @@ def existing_outputs(season: Season, files: list[str]) -> list[Path]:
             o = _out_path(p, season.folder, out_dir)
             if o.exists():
                 found.append(o)
-    return found
+    return found + [p for c in clips if (p := out_dir / clip_file(season, c)).exists()]
 
 
 # ---------------------------------------------------------------- helpers
@@ -156,54 +192,82 @@ def export_episode(tools: Tools, ep: EpisodeFiles, season_folder: Path, cuts: li
     report = progress or (lambda _x: None)
     report(0.0)
     final = _out_path(ep.video, season_folder, out_dir)
+    if not cuts:
+        done: list[str] = []
+        try:
+            for src in [ep.video, *ep.sidecars]:   # the video first, as when trimming
+                dst = _out_path(src, season_folder, out_dir)
+                _copy_atomic(src, dst)
+                done.append(dst.relative_to(out_dir).as_posix())
+        except OSError as e:
+            return EpisodeResult(name, "failed", None, _partial(e, done))
+        report(1.0)
+        return EpisodeResult(name, "copied")
+    sidecars = [(side, _out_path(side, season_folder, out_dir)) for side in ep.sidecars]
+    return _trim(tools, ep.video, sidecars, cuts, final, out_dir, mode, report, name)
+
+
+def export_clip(tools: Tools, clip: Clip, season: Season, out_dir: Path, mode: Mode = "smart",
+                progress: Callable[[float], None] | None = None) -> EpisodeResult:
+    """Write one OP/ED as its own video: its episode with everything else cut away.
+    Embedded subtitles come along, sidecar files do not."""
+    out_dir, name = Path(out_dir), clip_file(season, clip)
+    report = progress or (lambda _x: None)
+    report(0.0)
+    video = next((ep.video for ep in season.episodes if ep.video.name == clip.video), None)
+    if video is None:
+        return EpisodeResult(name, "failed", None, f"{clip.video} not found in the season folder", True)
+    r = _trim(tools, video, [], [(0.0, clip.start), (clip.end, math.inf)], out_dir / name, out_dir,
+              mode, report, name, title=clip.label)
+    r.clip = True
+    return r
+
+
+def _trim(tools: Tools, video_file: Path, sidecars: list[tuple[Path, Path]], cuts: list[Interval],
+          final: Path, out_dir: Path, mode: Mode, report: Callable[[float], None], name: str,
+          title: str | None = None) -> EpisodeResult:
+    """Write ``video_file`` without ``cuts`` to ``final``, and its ``(source, output)``
+    sidecars. ``title`` replaces the file's own."""
     try:
-        if not cuts:
-            done: list[str] = []
-            try:
-                for src in [ep.video, *ep.sidecars]:   # the video first, as when trimming
-                    dst = _out_path(src, season_folder, out_dir)
-                    _copy_atomic(src, dst)
-                    done.append(dst.relative_to(out_dir).as_posix())
-            except OSError as e:
-                return EpisodeResult(name, "failed", None, _partial(e, done))
-            report(1.0)
-            return EpisodeResult(name, "copied")
-        info = probe(tools, ep.video)
+        info = probe(tools, video_file)
         keep = _final_keep(tools, info, cuts, mode)
         if not keep:
-            return EpisodeResult(name, "failed", mode, "the approved cuts leave nothing to keep")
+            return EpisodeResult(name, "failed", mode, "the approved cuts leave nothing to keep"
+                                 if title is None else "there are no pictures between its times")
         final.parent.mkdir(parents=True, exist_ok=True)
         work = Path(tempfile.mkdtemp(prefix=".oped-work-", dir=final.parent))
     except FfmpegError as e:
-        return EpisodeResult(name, "failed", mode if cuts else None, e.stderr.strip()[-500:] or str(e))
+        return EpisodeResult(name, "failed", mode, e.stderr.strip()[-500:] or str(e))
     except (OSError, ValueError, SmartCutError) as e:
-        return EpisodeResult(name, "failed", mode if cuts else None, str(e))
+        return EpisodeResult(name, "failed", mode, str(e))
 
     part = _part(final)
     try:
         tm = _time_map(info, keep)
         # Sidecars first: they are cheap and the most likely to be unreadable.
         sides: list[tuple[Path, Path]] = []
-        for n, side in enumerate(ep.sidecars):
+        for n, (side, dst) in enumerate(sidecars):
             tmp = work / "side" / str(n) / side.name
             try:
                 retime_sidecar(side, tmp, tm)
             except (UnicodeDecodeError, pysubs2.exceptions.Pysubs2Error, av.error.FFmpegError,
                     ValueError) as e:
                 return EpisodeResult(name, "failed", mode, _sidecar_error(side, e))
-            sides.append((tmp, _out_path(side, season_folder, out_dir)))
-        report(0.05)
+            sides.append((tmp, dst))
+        report(0.02)
 
-        video = cut_video(tools, info, keep, work / "v.mkv", mode, work)
-        report(0.6)
+        # Nearly all of the time goes here
+        video = cut_video(tools, info, keep, work / "v.mkv", mode, work,
+                          lambda x: report(0.02 + 0.9 * x))
+        report(0.94)
         audio = cut_audio(tools, info, keep, work / "a.mka", work) if info.audio() else None
-        report(0.75)
+        report(0.96)
         sub_ext = ".mp4" if info.container == "mp4" else ".mkv"
         subs = retime_embedded_subs(info, tm, work / f"subs{sub_ext}")
         meta = write_ffmetadata(info.chapters, tm, work / "chapters.ffmeta") if info.chapters else None
-        report(0.85)
+        report(0.97)
 
-        _mux(tools, info, video, audio, subs, meta, part, final.suffix.lower(), work)
+        _mux(tools, info, video, audio, subs, meta, part, final.suffix.lower(), work, title)
         # The video first: it is the file most likely to be locked (open in a player).
         # If a later replace fails, the message names what was already updated.
         done: list[str] = []
@@ -230,7 +294,7 @@ def export_episode(tools: Tools, ep: EpisodeFiles, season_folder: Path, cuts: li
 
 
 def _mux(tools: Tools, info: MediaInfo, video: Path, audio: Path | None, subs: Path | None,
-         meta: Path | None, part: Path, ext: str, work: Path) -> None:
+         meta: Path | None, part: Path, ext: str, work: Path, title: str | None = None) -> None:
     fmt = _FORMATS.get(ext, "matroska")
     v = info.video()
     # Cover art: matroskadec exposes image attachments, and MP4 its covr atom, as
@@ -264,6 +328,8 @@ def _mux(tools: Tools, info: MediaInfo, video: Path, audio: Path | None, subs: P
     for pic in pics:
         cmd += ["-map", f"{src}:{pic.index}"]
     cmd += ["-map", f"{src}:t?", "-map_chapters", str(meta_idx), "-map_metadata", str(src), "-c", "copy"]
+    if title is not None:
+        cmd += ["-metadata", f"title={title}"]
 
     # Output stream order: first video, all audio, all subtitles (source order), cover
     # art, source attachments (they keep their own filename/mimetype tags), then the
@@ -297,8 +363,10 @@ def _extract_picture(tools: Tools, src: Path, pic: StreamInfo, out: Path) -> Pat
 
 def export_season(tools: Tools, project: Project, season: Season, files: list[str],
                   modes: dict[str, Mode] | None = None,
-                  progress: Callable[[str, float], None] | None = None) -> list[EpisodeResult]:
-    """Export ``files`` into the output folder. The overwrite check is the caller's job."""
+                  progress: Callable[[str, float], None] | None = None,
+                  clips: Sequence[Clip] = ()) -> list[EpisodeResult]:
+    """Export ``files``, then ``clips``, into the output folder. The overwrite check is the
+    caller's job. ``progress`` gets a file's name (``clip_file`` for a clip) and 0 to 1."""
     modes = modes or {}
     out_dir = output_folder(season.folder)
     out_dir.mkdir(parents=True, exist_ok=True)
@@ -314,4 +382,25 @@ def export_season(tools: Tools, project: Project, season: Season, files: list[st
         cb = (lambda x, f=f: progress(f, x)) if progress else None
         results.append(export_episode(tools, ep, season.folder, project.approved_intervals(f), out_dir,
                                       modes.get(f, "smart"), cb))
+    for clip in clips:
+        f = clip_file(season, clip)
+        cb = (lambda x, f=f: progress(f, x)) if progress else None
+        results.append(export_clip(tools, clip, season, out_dir, modes.get(f, "smart"), cb))
     return results
+
+
+def work_estimate(project: Project, season: Season, files: list[str],
+                  clips: Sequence[Clip] = ()) -> dict[str, float]:
+    """How long each output takes compared with the others, in the order they are made.
+
+    Trimming takes longest by far, as the result is decoded to check it. The shares for
+    copying and clips are measured on 45 min episodes and only need to be about right."""
+    sizes = {}
+    for ep in season.episodes:
+        try:
+            sizes[ep.video.name] = float(ep.video.stat().st_size)
+        except OSError:
+            pass
+    work = {f: sizes.get(f, 0.0) * (1.0 if project.approved_intervals(f) else 0.03) for f in files}
+    work.update({clip_file(season, c): sizes.get(c.video, 0.0) * 0.1 for c in clips})
+    return work

@@ -41,7 +41,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - "Approve all high" approves every proposed cut with high confidence and also every manual cut: the reference's own cut and cuts you added by hand (Ctrl+N), even an untouched 60 s placeholder, so check or delete those first.
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
-5. Export: pick the episodes (Select all / Deselect all help with a long list). Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
+5. Export: pick the episodes (Select all / Deselect all help with a long list). Below them, pick the openings and endings to save as their own videos: each one once, from its approved cut, into the `OP and ED` subfolder of the output. To get just one of them, use Deselect all and tick it. Embedded subtitles come along, separate subtitle files do not. A bar at the bottom shows the progress and an estimate of the time left. Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
 6. Clear folder closes the season. Your cuts, decisions and references stay saved in `oped-project.json`, so opening the folder again brings them back.
 
 ### Keyboard shortcuts

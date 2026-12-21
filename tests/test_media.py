@@ -57,3 +57,18 @@ def test_install_hint_per_os(monkeypatch, platform, hint):
 
     monkeypatch.setattr(media.sys, "platform", platform)
     assert str(ToolsMissing(["ffmpeg"])).endswith(hint)
+
+
+def test_run_reports_ffmpeg_progress_and_can_be_stopped(tools, tmp_path):
+    from oped.media import FfmpegError, run
+
+    cmd = [tools.ffmpeg, "-v", "error", "-f", "lavfi", "-i", "sine=d=2000", "-f", "null", "-"]
+    seen = []
+    assert run(cmd, progress=seen.append).returncode == 0
+    assert seen == sorted(seen) and seen[-1] == pytest.approx(2000, abs=1)
+
+    with pytest.raises(ZeroDivisionError):  # whatever progress raises stops ffmpeg
+        run([*cmd[:3], "-re", *cmd[3:]], progress=lambda s: 1 / 0)
+
+    with pytest.raises(FfmpegError, match="nope.mkv"):
+        run([tools.ffmpeg, "-v", "error", "-i", str(tmp_path / "nope.mkv"), "-f", "null", "-"], progress=seen.append)
