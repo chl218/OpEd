@@ -6,8 +6,8 @@ import shutil
 import tempfile
 from pathlib import Path
 
-from PySide6.QtCore import QUrl, Signal
-from PySide6.QtWidgets import QLabel, QVBoxLayout, QWidget
+from PySide6.QtCore import Qt, QUrl, Signal
+from PySide6.QtWidgets import QHBoxLayout, QLabel, QPushButton, QVBoxLayout, QWidget
 
 from ..media import Tools, run
 
@@ -18,6 +18,7 @@ LANDING_SLACK = 0.5  # positions below span start minus this are stale (pre-seek
 
 class Player(QWidget):
     error_occurred = Signal(str)
+    playing_changed = Signal(bool)
 
     def __init__(self, parent=None):
         super().__init__(parent)
@@ -39,11 +40,22 @@ class Player(QWidget):
         self._preview_offset = 0.0  # source time of the loaded preview clip's start
         self._in_preview = False
         self._last_pos = 0.0
+        self._playing = False  # playing, or waiting for the media to load
         self._layout = QVBoxLayout(self)
         self._layout.setContentsMargins(0, 0, 0, 0)
         self._placeholder = QLabel("No video loaded")
         self._placeholder.setMinimumHeight(180)
-        self._layout.addWidget(self._placeholder)
+        self._layout.addWidget(self._placeholder, 1)
+        # Lives here, not in the cut panel: that is disabled while a scan or export runs.
+        self.stop_button = QPushButton("■ Stop")
+        self.stop_button.setToolTip("Stop playback (Esc)")
+        self.stop_button.setFocusPolicy(Qt.NoFocus)
+        self.stop_button.setEnabled(False)
+        self.stop_button.clicked.connect(self.stop)
+        controls = QHBoxLayout()
+        controls.addWidget(self.stop_button)
+        controls.addStretch(1)
+        self._layout.addLayout(controls)
 
     # ---- backend (lazy) ----
     def _create_backend(self):
@@ -78,16 +90,23 @@ class Player(QWidget):
             return False
         self._video, self._audio = video, audio
         self._attach(mp)
-        self._placeholder.hide()
-        self._layout.addWidget(video, 1)
+        self._layout.insertWidget(0, video, 1)
         video.setMinimumHeight(180)
+        self._show_video(True)
         return True
+
+    def _show_video(self, on: bool) -> None:
+        """Show the video surface, or the "No video loaded" placeholder instead of it."""
+        self._placeholder.setVisible(not on)
+        if self._video is not None:
+            self._video.setVisible(on)
 
     # ---- public API ----
     def load(self, path: Path) -> None:
         path = Path(path)
         same = path == self._path and not self._source_failed and not self._in_preview
         self._path = path
+        self._set_playing(False)
         self._reset_sequence()
         self._reset_preview_state()
         if not same:
@@ -96,9 +115,49 @@ class Player(QWidget):
         self._last_pos = 0.0
         if not self._ensure_backend():
             return
+        self._show_video(True)
         self._mp.stop()
         self._mp.setSource(QUrl.fromLocalFile(str(self._path)))
         self._sync_loaded()
+
+    def unload(self) -> None:
+        """Stop and forget the current video, releasing its file."""
+        self._path = None
+        self._set_playing(False)
+        self._reset_sequence()
+        self._loaded = False
+        self._source_failed = False
+        self._last_pos = 0.0
+        if self._mp is not None:
+            self._mp.stop()
+            self._mp.setSource(QUrl())
+            self._show_video(False)
+        self._reset_preview_state()  # after the clip's file is released
+
+    def is_playing(self) -> bool:
+        return self._playing
+
+    def stop(self) -> bool:
+        """Stop playback, leaving the playhead where it is. Returns whether anything was
+        playing (or waiting for the media to load)."""
+        if not self._playing:
+            return False
+        if self._in_preview:
+            self._last_pos = self._mp.position() / 1000.0 + self._preview_offset
+            self._mp.stop()
+            self._restore_source()
+        else:
+            self._mp.pause()
+            self._reset_sequence()
+        self._set_playing(False)
+        return True
+
+    def _set_playing(self, on: bool) -> None:
+        if on == self._playing:
+            return
+        self._playing = on
+        self.stop_button.setEnabled(on)
+        self.playing_changed.emit(on)
 
     def _sync_loaded(self) -> None:
         """Seed `_loaded` from the player's own status (signals are not always emitted)."""
@@ -133,7 +192,7 @@ class Player(QWidget):
     def play_spans(self, spans: list[tuple[float, float]]) -> None:
         spans = [s for s in spans if s[1] > s[0]]
         self._reset_sequence()
-        if not spans or not self._ensure_backend():
+        if not spans or self._path is None or not self._ensure_backend():
             return
         if self._in_preview:
             self._restore_source()
@@ -143,6 +202,7 @@ class Player(QWidget):
             self._play_previews(spans)
             return
         self._spans = spans
+        self._set_playing(True)
         if not self._loaded:
             self._pending = True  # started from _on_status once the media is ready
             return
@@ -168,6 +228,7 @@ class Player(QWidget):
         if self._index >= len(self._spans):
             self._mp.pause()
             self._reset_sequence()
+            self._set_playing(False)
             return
         start, end = self._spans[self._index]
         self._landing = (start - LANDING_SLACK, end)
@@ -199,6 +260,7 @@ class Player(QWidget):
                 else:
                     self._mp.pause()
                     self._restore_source()
+                    self._set_playing(False)
             return
         if status in (S.LoadedMedia, S.BufferedMedia, S.BufferingMedia, S.StalledMedia):
             self._loaded = True
@@ -209,11 +271,13 @@ class Player(QWidget):
             self._loaded = False
         elif status == S.EndOfMedia:
             self._reset_sequence()
+            self._set_playing(False)
 
     # ---- error fallback ----
     def _on_error(self, *args) -> None:
         msg = args[1] if len(args) > 1 else "playback error"
         if self._in_preview:
+            self._set_playing(False)
             self.error_occurred.emit(f"Preview clip playback failed: {msg}")
             return
         self._source_failed = True
@@ -225,10 +289,12 @@ class Player(QWidget):
             self._play_previews(spans)
             return
         self._reset_sequence()
+        self._set_playing(False)
         self.error_occurred.emit(f"Playback failed: {msg}")
 
     def _play_previews(self, spans: list[tuple[float, float]]) -> None:
         if self.tools is None or self._path is None:
+            self._set_playing(False)
             self.error_occurred.emit("Playback failed and ffmpeg is unavailable for preview clips.")
             return
         self._cleanup_tmp()
@@ -250,12 +316,14 @@ class Player(QWidget):
                 )
                 clips.append((start, out))
         except Exception as e:
+            self._set_playing(False)
             self.error_occurred.emit(f"Could not generate preview clips: {e}")
             self._cleanup_tmp()
             return
         self._clips = clips
         self._clip_i = 0
         self._in_preview = True
+        self._set_playing(True)
         self._load_clip()
 
     def _load_clip(self) -> None:

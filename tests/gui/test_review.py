@@ -4,7 +4,7 @@ import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
 
-from conftest import FakePlayer
+from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
 from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time
 from oped.gui.main_window import MainWindow
@@ -285,6 +285,7 @@ class FakeMP(QObject):
     def __init__(self):
         super().__init__()
         self.positions, self.sources, self.played, self.paused = [], [], 0, 0
+        self.pos, self.stopped = 0, 0
         self._err = QMediaPlayer.Error.NoError
         self._status = S.NoMedia
 
@@ -304,10 +305,10 @@ class FakeMP(QObject):
         self.paused += 1
 
     def stop(self):
-        pass
+        self.stopped += 1
 
     def position(self):
-        return 0
+        return self.pos
 
     def error(self):
         return self._err
@@ -452,6 +453,88 @@ def test_player_missing_backend_reports_error(qtbot, monkeypatch):
     pl.seek(3)
     assert errors and "no backend" in errors[0]
     assert pl.position() == 3.0
+
+
+def test_player_stop_keeps_playhead_and_drives_button(qtbot):
+    pl, mp = make_player(qtbot)
+    seen = []
+    pl.playing_changed.connect(seen.append)
+    assert not pl.stop_button.isEnabled() and pl.stop() is False
+    pl.play_spans([(10.0, 100.0), (200.0, 210.0)])
+    assert pl.is_playing() and pl.stop_button.isEnabled()
+    mp.pos = 42000
+    mp.positionChanged.emit(42000)
+    qtbot.mouseClick(pl.stop_button, Qt.LeftButton)
+    assert mp.paused == 1 and pl.position() == 42.0
+    assert not pl.is_playing() and not pl.stop_button.isEnabled()
+    mp.positionChanged.emit(100000)  # the second span must not start
+    assert mp.positions == [10000] and seen == [True, False]
+
+
+def test_player_stop_before_media_loads_never_starts(qtbot):
+    pl, mp = make_player(qtbot, loaded=False)
+    pl.play_spans([(10.0, 15.0)])
+    assert pl.is_playing() and pl.stop() is True
+    mp.emit_status(S.LoadedMedia)
+    assert mp.played == 0 and not pl.is_playing()
+
+
+def test_player_stop_during_preview_clip(qtbot, monkeypatch):
+    monkeypatch.setattr(player_mod, "run", fake_run([]))
+    pl, mp = make_player(qtbot)
+    pl.tools = Tools("ffmpeg", "ffprobe")
+    pl._source_failed = True
+    pl.play_spans([(5.0, 8.0), (60.0, 80.0)])
+    tmp, n = pl._tmp, len(mp.sources)
+    assert pl.is_playing()
+    mp.pos = 2000
+    assert pl.stop() is True
+    assert pl.position() == 7.0 and not tmp.exists() and not pl.is_playing()  # episode time
+    mp.mediaStatusChanged.emit(S.EndOfMedia)
+    assert len(mp.sources) == n
+
+
+@pytest.mark.parametrize("end", ["last_span", "end_of_media", "load", "error"])
+def test_player_reports_not_playing_when_playback_ends(qtbot, end):
+    pl, mp = make_player(qtbot)  # tools is None: an error has no fallback
+    pl.play_spans([(5.0, 8.0)])
+    assert pl.is_playing()
+    {
+        "last_span": lambda: (mp.positionChanged.emit(5100), mp.positionChanged.emit(8000)),
+        "end_of_media": lambda: mp.mediaStatusChanged.emit(S.EndOfMedia),
+        "load": lambda: pl.load(Path("other.mkv")),
+        "error": lambda: mp.errorOccurred.emit(QMediaPlayer.Error.FormatError, "bad"),
+    }[end]()
+    assert not pl.is_playing()
+
+
+@pytest.mark.parametrize("end", ["last_clip", "clip_error", "generation_failed"])
+def test_player_reports_not_playing_when_previews_end(qtbot, monkeypatch, end):
+    monkeypatch.setattr(player_mod, "run", fake_run([]))
+    pl, mp = make_player(qtbot)
+    pl.tools = Tools("ffmpeg", "ffprobe")
+    pl.play_spans([(5.0, 8.0)])
+    if end == "generation_failed":
+        monkeypatch.setattr(player_mod, "run", raise_(OSError("no space")))
+    mp.errorOccurred.emit(QMediaPlayer.Error.FormatError, "bad")
+    if end != "generation_failed":
+        assert pl.is_playing()  # falling back to generated clips is still playing
+        if end == "last_clip":
+            mp.mediaStatusChanged.emit(S.EndOfMedia)
+        else:
+            mp.errorOccurred.emit(QMediaPlayer.Error.FormatError, "bad clip")
+    assert not pl.is_playing()
+
+
+def test_player_unload_forgets_the_video(qtbot):
+    pl, mp = make_player(qtbot)
+    pl.play_spans([(5.0, 8.0)])
+    pl.unload()
+    assert mp.sources[-1] == "" and not pl.is_playing() and pl.position() == 0.0
+    assert not pl._placeholder.isHidden()
+    n = mp.played
+    pl.play_spans([(5.0, 8.0)])  # nothing loaded: does nothing
+    assert mp.played == n and not pl.is_playing()
 
 
 def test_window_passes_tools_to_player(qtbot, tmp_path):
