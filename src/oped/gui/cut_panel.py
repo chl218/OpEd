@@ -172,6 +172,7 @@ class TimeEdit(QLineEdit):
 
 class CutPanel(QWidget):
     changed = Signal()
+    fill_requested = Signal()  # extend the selected cut over the silence around it
 
     def __init__(self, player, parent=None):
         super().__init__(parent)
@@ -194,6 +195,11 @@ class CutPanel(QWidget):
 
         self.add_button = QPushButton("+ Add cut")
         self.ref_button = QPushButton("Mark as reference")
+        self.fill_button = QPushButton("Fill silence")
+        self.fill_button.setToolTip(
+            "Extend both ends of the selected cut over the silence next to them, and over a\n"
+            "sound that fades out or in while the picture is black. Scanning does this too.")
+        self.fill_button.clicked.connect(self.fill_requested)
         self.add_button.clicked.connect(self.add_cut)
         self.ref_button.clicked.connect(self.mark_reference)
         self.timeline = Timeline()
@@ -214,6 +220,7 @@ class CutPanel(QWidget):
         top = QHBoxLayout()
         top.addWidget(self.add_button)
         top.addWidget(self.ref_button)
+        top.addWidget(self.fill_button)
         top.addStretch(1)
         cuts = QWidget()
         cuts_col = QVBoxLayout(cuts)
@@ -339,6 +346,13 @@ class CutPanel(QWidget):
             c.revert = None
             self._sync_reference(c)
             self._mutated()
+
+    def set_times(self, c: Cut, start: float, end: float) -> None:
+        """Change both times at once, as an edit that Reset undoes."""
+        self._remember(c)
+        c.start, c.end = start, end
+        self._edited(c)
+        self._mutated()
 
     def _sync_reference(self, c: Cut) -> None:
         ref = self._own_reference(c)
@@ -644,6 +658,7 @@ class CutPanel(QWidget):
         self.add_button.setEnabled(self.project is not None)
         self.ref_button.setEnabled(self._current() is not None)
         self.zoom_button.setEnabled(self._current() is not None)
+        self.fill_button.setEnabled(self._current() is not None)
 
     def row_texts(self) -> list[str]:
         out = []

@@ -417,7 +417,7 @@ def test_open_files_scan_uses_a_reference_from_an_unselected_episode(qtbot, tmp_
         seen["readable"] = [ep.video.name for ep in s.episodes]
         return lambda name: None
 
-    def fake_scan(project, feats, progress, duration=None, files=None):
+    def fake_scan(project, feats, progress, duration=None, files=None, fill=None):
         seen["files"] = files
         project.episodes["E2.mkv"].flags = ["No OP 1 found"]
 

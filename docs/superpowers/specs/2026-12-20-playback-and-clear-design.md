@@ -137,3 +137,10 @@ Seventh round, 2026-12-21:
 - **Export progress.** One bar for all files, weighted by how long each takes, with the time
   left estimated from the pace of the last 30 s. Most of a smart cut is decoding the result to
   check it, so ffmpeg's own progress is read there and while re-encoding.
+Eighth round, 2026-12-21:
+
+- **Fill the silence around a cut** (`silence.py`). Each end moves outwards over the longest
+  silence (-50 dB or less) that begins within 1.5 s of it, then over the fade beyond, up to
+  3 dB below its loudest point, but there only while the picture is black. At most 15 s, never
+  inwards. A scan does this for every cut it proposes, the reference's own included (the
+  reference keeps the span of the music); "Fill silence" does it for the selected cut.

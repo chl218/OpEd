@@ -18,6 +18,10 @@ Every match then grows past the reference (``grow``, up to ``GROW_MAX`` per edge
 episode keeps matching the reference episode's audio, so a reference marked inside the
 OP/ED still finds the whole of it elsewhere.
 
+With ``fill`` (``SeasonFeatures.fill_silence``) every proposal, the reference's own cut
+included, is then extended over the silence around it. The reference itself keeps the span
+of the music, which is what is searched for.
+
 Failure handling: if features cannot be built for an episode, or the reference itself is
 unusable (its episode is missing from the project, or its span is empty or beyond the
 episode), the episode gets the flag ``Scan failed: <reason>``, its existing proposals for
@@ -36,9 +40,11 @@ from oped.fingerprint import FPS, episode_features
 from oped.matching import discover_references, find_reference, find_variant, grow
 from oped.media import Tools, probe
 from oped.project import HIGH, WEAK, Cut, Project, Reference, new_id
+from oped.silence import fill_silence
 
 FeatureSource = Callable[[str], np.ndarray]
 DurationSource = Callable[[str], float]
+Fill = Callable[[str, float, float], tuple[float, float]]
 
 ED_TAIL = 120.0  # an ED ending at most this many seconds before the end runs to the end
 
@@ -65,6 +71,9 @@ class SeasonFeatures:
 
     def duration(self, name: str) -> float:
         return float(self._info(name).duration)
+
+    def fill_silence(self, name: str, start: float, end: float) -> tuple[float, float]:
+        return fill_silence(self._tools, self._info(name), start, end)
 
 
 def make_feature_source(tools: Tools, season: Season, cache_dir: Path | None) -> SeasonFeatures:
@@ -96,10 +105,19 @@ def _ed_end(name: str, end: float, duration: DurationSource | None) -> float:
     return total if end <= total <= end + ED_TAIL else end
 
 
+def _filled(name: str, cut: Cut, fill: Fill | None) -> Cut:
+    if fill is not None:
+        try:
+            cut.start, cut.end = fill(name, cut.start, cut.end)
+        except Exception:  # noqa: BLE001 - the match is good without it
+            pass
+    return cut
+
+
 def scan(project: Project, feats: FeatureSource,
          progress: Callable[[str, float], None] | None = None,
          duration: DurationSource | None = None,
-         files: Collection[str] | None = None) -> None:
+         files: Collection[str] | None = None, fill: Fill | None = None) -> None:
     """Scan every episode, or only ``files``. A reference may be in an episode outside
     ``files``; that episode is read but not changed."""
     refs = [r for r in project.references if r.confirmed]
@@ -178,7 +196,7 @@ def scan(project: Project, feats: FeatureSource,
                        and (k.status in ("approved", "rejected") or k.edited))
             if any(_overlap_fraction(c.start, c.end, k.start, k.end) > 0.5 for k in decided):
                 continue
-            kept.append(c)
+            kept.append(_filled(name, c, fill))
         kept.sort(key=lambda c: (c.start, c.end))
         state.cuts = kept
         state.flags = flags

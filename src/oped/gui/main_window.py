@@ -420,6 +420,7 @@ class MainWindow(QMainWindow):
             self.player.error_occurred.connect(self._on_player_error)
         self.cut_panel = CutPanel(player=self.player)
         self.cut_panel.changed.connect(self._on_cuts_changed)
+        self.cut_panel.fill_requested.connect(self.fill_silence)
         self.thumbs = ThumbLoader(self)
         self.thumbs.frame_ready.connect(self.cut_panel.timeline.add_frame)
         self.cut_panel.timeline.frames_wanted.connect(self.thumbs.load_more)
@@ -1046,7 +1047,8 @@ class MainWindow(QMainWindow):
         feats, files = self._feats, self._scan_files
 
         def work(progress):
-            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None), files=files)
+            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None), files=files,
+                 fill=getattr(feats, "fill_silence", None))
             return snapshot
 
         self._set_busy("Scanning")
@@ -1067,6 +1069,30 @@ class MainWindow(QMainWindow):
         flagged = sum(1 for st in done if st.flags)
         self.statusBar().showMessage(
             f"Scan finished: {len(done)} episode{'' if len(done) == 1 else 's'}, {flagged} flagged.", 10000)
+
+    def fill_silence(self) -> None:
+        """Extend the selected cut over the silence around it, whatever its status."""
+        cut, name = self.cut_panel._current(), self.cut_panel.file
+        if not self._ready() or cut is None:
+            return
+        feats = make_feature_source(self.tools, self._folder_season or self.season, default_cache_dir())
+        start, end = cut.start, cut.end
+
+        def done(times) -> None:
+            if self._closed:  # quit while running: no dialogs, no widget updates
+                return
+            self._set_busy("")
+            if tuple(times) == (start, end):
+                self.statusBar().showMessage("There is no silence next to this cut to fill.", 10000)
+                return
+            self.cut_panel.set_times(cut, *times)
+            self.statusBar().showMessage(
+                f"Extended by {start - times[0]:.1f} s before and {times[1] - end:.1f} s after.", 10000)
+
+        self._set_task_notice("")
+        self._set_busy("Looking for silence")
+        self._start_worker(lambda _progress: feats.fill_silence(name, start, end), done,
+                           "Could not look for silence")
 
     def _is_open(self, name: str) -> bool:
         return self._files is None or name in self._files

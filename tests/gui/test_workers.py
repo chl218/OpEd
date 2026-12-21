@@ -702,3 +702,61 @@ def test_no_progress_bar_while_the_fallback_question_is_open(qtbot, window_with_
     w.start_export()
     qtbot.waitUntil(lambda: w.summary_dialog is not None, timeout=5000)
     assert hidden == [True, False]
+
+# ---------------------------------------------------------------- Fill silence
+
+class FeatsWithFill:
+    def __init__(self, fill):
+        self.fill_silence = fill
+
+    def __call__(self, name):
+        return ed_feats(*REPEATING[name])
+
+
+def test_scan_passes_on_the_fill(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    fake_source(monkeypatch, FeatsWithFill(lambda name, start, end: (start - 5, end)))
+    p.references.append(Reference("r", "OP", "OP 1", "E1.mkv", 30, 90))
+    w.start_scan()
+    qtbot.waitUntil(lambda: idle(w), timeout=20000)
+    assert p.episodes["E1.mkv"].cuts[0].start == 25
+
+
+def test_fill_silence_button_changes_the_selected_cut(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    p.episodes["E1.mkv"].cuts = [Cut("a", 5, 6), Cut("b", 30, 90, "approved", confidence=0.9)]
+    asked = []
+    fake_source(monkeypatch, FeatsWithFill(lambda *a: asked.append(a) or (25.5, 91)))
+    w.cut_panel.set_episode(p, "E1.mkv", 100, 24.0)  # these files cannot be probed
+    w.cut_panel.select(1)
+    qtbot.mouseClick(w.cut_panel.fill_button, Qt.LeftButton)
+    assert not w.cut_panel.isEnabled()  # so the cut cannot change meanwhile
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    c = p.episodes["E1.mkv"].cuts[1]
+    assert asked == [("E1.mkv", 30, 90)] and (c.start, c.end, c.edited, c.status) == (25.5, 91, True, "approved")
+    w.cut_panel.reset_times(1)
+    assert (c.start, c.end, c.edited) == (30, 90, False)
+
+
+def test_fill_silence_without_any_says_so(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    p.episodes["E1.mkv"].cuts = [Cut("a", 30, 90)]
+    fake_source(monkeypatch, FeatsWithFill(lambda name, start, end: (start, end)))
+    w.cut_panel.set_episode(p, "E1.mkv", 100, 24.0)  # these files cannot be probed
+    w.cut_panel.select(0)
+    w.cut_panel.fill_button.click()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert not c.edited and c.revert is None and "silence" in w.statusBar().currentMessage().lower()
+
+
+def test_fill_silence_failure_and_no_cut(qtbot, window_with_project, monkeypatch):
+    w, p = window_with_project
+    assert not w.cut_panel.fill_button.isEnabled()
+    p.episodes["E1.mkv"].cuts = [Cut("a", 30, 90)]
+    fake_source(monkeypatch, FeatsWithFill(raise_(OSError("unplugged"))))
+    w.cut_panel.set_episode(p, "E1.mkv", 100, 24.0)
+    w.cut_panel.select(0)
+    w.cut_panel.fill_button.click()
+    qtbot.waitUntil(lambda: idle(w), timeout=5000)
+    assert "unplugged" in w.banner.text() and p.episodes["E1.mkv"].cuts[0].start == 30
