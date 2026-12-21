@@ -423,6 +423,15 @@ class CutPanel(QWidget):
         if spans:
             self.player.play_spans(spans)
 
+    def play_cut(self, index: int) -> None:
+        """Select a cut and play all of it, from its start to its end."""
+        cuts = self._cuts()
+        if not 0 <= index < len(cuts):
+            return
+        self.select(index)
+        c = cuts[index]
+        self.player.play_spans([(c.start, min(c.end, self.duration))])
+
     def mark_reference(self) -> None:
         c = self._current()
         if c is None or self.project is None:
@@ -531,12 +540,14 @@ class CutPanel(QWidget):
                 lay.addWidget(QLabel("–"))
         lay.addWidget(QLabel(confidence_level(c.confidence)))
         for text, fn in (
+            ("▶ Play", lambda i=i: self.play_cut(i)),
             ("Approve", lambda i=i: self._row_action(i, "approved")),
             ("Reject", lambda i=i: self._row_action(i, "rejected")),
             ("Delete", lambda i=i: self.delete(i)),
         ):
             b = QPushButton(text)
-            b.clicked.connect(fn)
+            # clicked passes `checked`, which would otherwise replace the row index
+            b.clicked.connect(lambda _checked=False, fn=fn: fn())
             lay.addWidget(b)
         row.mousePressEvent = lambda _e, i=i: self.select(i)
         return row

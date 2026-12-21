@@ -3,6 +3,7 @@ from pathlib import Path
 import pytest
 from PySide6.QtCore import Qt
 from PySide6.QtTest import QTest
+from PySide6.QtWidgets import QPushButton
 
 from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
@@ -115,6 +116,32 @@ def test_play_edge_uses_edge_plan(qtbot):
     panel.select(0)
     panel.play_edge()
     assert fp.spans == [(0, 2), (60, 62)]
+
+
+def test_row_play_plays_the_whole_cut_with_current_times(qtbot):
+    _p, fp, pn = make_panel(qtbot, [Cut("a", 10, 100), Cut("b", 1300, 1500)], duration=1400)
+    row = pn.rows_layout.itemAt(1).widget()
+    button = next(b for b in row.findChildren(QPushButton) if b.text() == "▶ Play")
+    qtbot.mouseClick(button, Qt.LeftButton)
+    assert pn.selected == 1 and fp.spans == [(1300, 1400)]  # clamped to the file
+    pn.edit_time(0, "start", "00:20")
+    pn.play_cut(0)
+    assert pn.selected == 0 and fp.spans == [(20.0, 100)]
+    pn.play_cut(9)  # out of range: ignored
+    assert fp.spans == [(20.0, 100)]
+
+
+@pytest.mark.parametrize("text,expected", [
+    ("Approve", [("a", "proposed"), ("b", "approved")]),
+    ("Reject", [("a", "proposed"), ("b", "rejected")]),
+    ("Delete", [("a", "proposed")]),
+])
+def test_row_buttons_act_on_their_own_row(qtbot, text, expected):
+    p, _fp, pn = make_panel(qtbot, [Cut("a", 10, 100), Cut("b", 1300, 1390)])
+    row = pn.rows_layout.itemAt(1).widget()
+    button = next(b for b in row.findChildren(QPushButton) if b.text() == text)
+    qtbot.mouseClick(button, Qt.LeftButton)
+    assert [(c.id, c.status) for c in p.episodes["E1.mkv"].cuts] == expected
 
 
 def test_time_edit_rejects_bad_input(qtbot):
