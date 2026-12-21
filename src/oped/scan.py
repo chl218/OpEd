@@ -27,7 +27,7 @@ from __future__ import annotations
 
 from dataclasses import replace
 from pathlib import Path
-from typing import Callable
+from typing import Callable, Collection
 
 import numpy as np
 
@@ -98,7 +98,10 @@ def _ed_end(name: str, end: float, duration: DurationSource | None) -> float:
 
 def scan(project: Project, feats: FeatureSource,
          progress: Callable[[str, float], None] | None = None,
-         duration: DurationSource | None = None) -> None:
+         duration: DurationSource | None = None,
+         files: Collection[str] | None = None) -> None:
+    """Scan every episode, or only ``files``. A reference may be in an episode outside
+    ``files``; that episode is read but not changed."""
     refs = [r for r in project.references if r.confirmed]
     ref_cache: dict[str, np.ndarray | Exception] = {}
     feat_cache: dict[str, np.ndarray | Exception] = {}
@@ -132,7 +135,7 @@ def scan(project: Project, feats: FeatureSource,
             raise got
         return got
 
-    names = list(project.episodes)
+    names = [n for n in project.episodes if files is None or n in files]
     for i, name in enumerate(names):
         state = project.episodes[name]
         flags: list[str] = []

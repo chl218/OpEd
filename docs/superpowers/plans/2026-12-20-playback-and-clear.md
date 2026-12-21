@@ -10,6 +10,8 @@
 
 **Spec:** `docs/superpowers/specs/2026-12-20-playback-and-clear-design.md`
 
+> **Changed after this plan was carried out:** Clear folder keeps the saved cuts (Tasks 4 and 5's erasing and confirmation were removed), and more was added. See "Changes after review" in the spec.
+
 ## Global Constraints
 
 - The "Global Constraints" of `docs/superpowers/plans/2026-11-12-oped.md` still apply.

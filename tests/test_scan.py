@@ -358,3 +358,19 @@ def test_proposal_grows_past_a_short_reference():
     assert (c.start, c.end) == pytest.approx((40, 100), abs=0.5)
     (own,) = p.episodes["E1.mkv"].cuts
     assert (own.start, own.end) == (100, 130)      # the reference's own cut stays as marked
+
+
+def test_scan_limited_to_some_files_leaves_the_others_alone():
+    p, fs = _three()
+    p.episodes["E3.mkv"].cuts = [Cut("old", 1, 2, "proposed", "r", 0.9)]
+    fetched, seen = [], []
+
+    def feats(name):
+        fetched.append(name)
+        return fs[name]
+
+    scan(p, feats, lambda n, x: seen.append((n, x)), files=["E2.mkv"])
+    assert len(p.episodes["E2.mkv"].cuts) == 1 and p.episodes["E2.mkv"].scanned  # reference is in E1
+    assert p.episodes["E1.mkv"].cuts == [] and not p.episodes["E1.mkv"].scanned
+    assert [c.id for c in p.episodes["E3.mkv"].cuts] == ["old"]
+    assert "E3.mkv" not in fetched and seen == [("E2.mkv", 1.0)]

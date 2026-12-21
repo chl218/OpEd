@@ -1,6 +1,6 @@
 # Play, Stop and Clear folder: design
 
-Status: approved 2026-12-20.
+Status: approved 2026-12-20, then changed by the user the same day: see "Changes after review", which wins over the text above it.
 
 ## Intent
 
@@ -64,3 +64,22 @@ For Clear, the user chose erasing the saved cuts over only closing the folder.
 
 Exact wording, how the player reports that it is playing, and test layout. Update the README
 shortcut table and the usage steps.
+
+## Changes after review
+
+Requested by the user on 2026-12-20, after the first version was built. How each works in
+detail is our reading.
+
+- **Clear folder keeps the saved cuts.** It saves pending changes and closes the folder,
+  without asking. If the changes cannot be saved, the folder stays open and the banner says so.
+- **Play turns into Stop** on the row being played, and back when playback ends for any
+  reason. The confirm window's Play buttons do the same. Stop under the video stays, because
+  the rows are disabled during a scan.
+- **Time marks** under the time bar, at round steps at least 60 px apart.
+- **Dragging on the time bar.** The middle of the selected cut moves it, keeping its length;
+  its ends adjust one edge. Clicking another cut selects it. Movement under 3 px is a click.
+  A drag is a time edit like any other: it survives a re-scan, and dragging a reference's own
+  cut moves the reference.
+- **Open files** opens some of a folder's episodes. Only those are listed, scanned, approved
+  and exported. The folder's other episodes keep their saved cuts, and a reference in one of
+  them is still used. The files must be in one folder, because a season is one folder.

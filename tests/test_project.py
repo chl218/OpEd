@@ -13,12 +13,8 @@ from oped.project import (
     Project,
     Reference,
     confidence_level,
-    delete_project,
-    fallback_path,
     load_project,
-    local_path,
     new_id,
-    project_path,
     save_project,
 )
 
@@ -170,29 +166,3 @@ def test_failed_save_leaves_no_tmp(tmp_path, monkeypatch):
         save_project(p)
     assert sorted(x.name for x in season_dir.iterdir()) == ["E1.mkv"]
     assert not list(data.rglob("*.tmp"))
-
-
-def test_delete_project_removes_both_copies_and_nothing_else(tmp_path, monkeypatch):
-    monkeypatch.setattr(platformdirs, "user_data_dir", lambda app: str(tmp_path / "data"))
-    season = tmp_path / "[Sub] Show's 進撃"
-    season.mkdir()
-    (season / "E1.mkv").write_bytes(b"v")
-    other = fallback_path(tmp_path / "Other")
-    for p in (local_path(season), fallback_path(season), other):
-        p.parent.mkdir(parents=True, exist_ok=True)
-        p.write_text("{}", encoding="utf-8")
-    delete_project(season)
-    assert project_path(season) is None
-    assert (season / "E1.mkv").read_bytes() == b"v" and other.exists()
-    delete_project(season)  # nothing saved: no error
-
-
-def test_delete_project_refuses_an_unreachable_folder(tmp_path, monkeypatch):
-    monkeypatch.setattr(platformdirs, "user_data_dir", lambda app: str(tmp_path / "data"))
-    gone = tmp_path / "unplugged"
-    copy = fallback_path(gone)
-    copy.parent.mkdir(parents=True)
-    copy.write_text("{}", encoding="utf-8")
-    with pytest.raises(OSError):
-        delete_project(gone)
-    assert copy.exists()

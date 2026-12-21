@@ -1,13 +1,13 @@
 import json
 from pathlib import Path
 
-from PySide6.QtCore import Qt
+from PySide6.QtCore import Qt, QThreadPool
 
-from conftest import raise_
+from conftest import FakePlayer, raise_
 from oped.gui import main_window
 from oped.gui.main_window import MainWindow
 from oped.media import ToolsMissing
-from oped.project import Cut, EpisodeState, Project, Reference, load_project
+from oped.project import Cut, EpisodeState, Project, Reference
 
 
 def test_missing_ffmpeg_shows_banner_not_crash(qtbot, monkeypatch):
@@ -260,129 +260,167 @@ def data_dir(tmp_path, monkeypatch):
     return data
 
 
-def _answer_clear(monkeypatch, answer):
-    asked = []
-    monkeypatch.setattr(main_window, "confirm_clear",
-                        lambda parent, name, counts: asked.append((name, counts)) or answer)
-    return asked
-
-
-def test_clear_folder_erases_cuts_and_resets(qtbot, data_dir, window_with_project, monkeypatch):
+def test_clear_folder_closes_and_keeps_the_saved_cuts(qtbot, data_dir, window_with_project):
     w, p = window_with_project
     folder = Path(p.folder)
     p.references = [Reference("r", "OP", "OP 1", "E1.mkv", 0, 90)]
-    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90), Cut("b", 100, 110)]
-    w._autosave()
-    assert (folder / "oped-project.json").exists()
-    w.mark_dirty()  # an autosave is pending
+    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90, "approved", "r"), Cut("b", 100, 110)]
+    w.mark_dirty()  # not saved yet: clearing must not lose it
     w.player.play_spans([(0, 90)])
-    asked = _answer_clear(monkeypatch, True)
-    w.action_clear.trigger()
-    assert asked == [("Show S1", (2, 1))]
+    w.action_clear.trigger()  # no question: nothing is lost
     assert w.project is None and w.season is None and w.episode_list.count() == 0
     assert w.cut_panel.project is None and w.player.loaded is None and not w.player.playing
     assert w.windowTitle() == "OpEd" and w.banner_frame.isHidden()
     assert not w.action_clear.isEnabled() and not w.action_scan.isEnabled()
-    assert w.action_open.isEnabled()
-    qtbot.wait(main_window.AUTOSAVE_MS + 200)
-    w.close()
-    assert sorted(f.name for f in folder.iterdir()) == ["E1.mkv", "E2.mkv", "E3.mkv"]
+    assert w.action_open.isEnabled() and w.action_open_files.isEnabled()
     w.open_folder(folder)
-    assert w.project.references == []
-    assert all(not st.cuts for st in w.project.episodes.values())
+    assert w.project.references == p.references
+    assert w.project.episodes["E1.mkv"].cuts == p.episodes["E1.mkv"].cuts
     assert w.action_clear.isEnabled()
 
 
-def test_clear_folder_cancelled_changes_nothing(qtbot, data_dir, window_with_project, monkeypatch):
+def test_clear_folder_is_blocked_while_busy_or_empty(qtbot, data_dir, window_with_project):
     w, p = window_with_project
-    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
-    w._autosave()
-    w.player.play_spans([(0, 90)])
-    asked = _answer_clear(monkeypatch, False)
-    w.action_clear.trigger()
-    assert len(asked) == 1
-    assert w.project is p and w.player.playing and w.episode_list.count() == 3
-    assert load_project(w.season).episodes["E1.mkv"].cuts == p.episodes["E1.mkv"].cuts
-
-
-def test_clear_folder_is_blocked_while_busy_or_empty(qtbot, data_dir, window_with_project, monkeypatch):
-    w, p = window_with_project
-    asked = _answer_clear(monkeypatch, True)
     w._set_busy("Scanning")
-    enabled = w.action_clear.isEnabled()
+    enabled = w.action_clear.isEnabled(), w.action_open_files.isEnabled()
     w.clear_folder()
     w._set_busy("")  # before asserting: closing a busy window opens a blocking dialog
-    assert not enabled and asked == [] and w.project is p
+    assert enabled == (False, False) and w.project is p
     fresh = MainWindow()
     qtbot.addWidget(fresh)
     assert not fresh.action_clear.isEnabled()
     fresh.clear_folder()
-    assert asked == []
 
 
-def test_clear_folder_failure_keeps_the_folder_open(qtbot, data_dir, window_with_project, monkeypatch):
+def test_clear_folder_stays_open_when_changes_cannot_be_saved(qtbot, data_dir, window_with_project, monkeypatch):
     w, p = window_with_project
     p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
-    w.mark_dirty()  # not saved yet
-    _answer_clear(monkeypatch, True)
-    monkeypatch.setattr(main_window, "delete_project", raise_(PermissionError(13, "file is locked")))
+    save = main_window.save_project
+    monkeypatch.setattr(main_window, "save_project", raise_(PermissionError(13, "disk is full")))
+    w._autosave()  # an earlier save already failed, so no save is pending
     w.action_clear.trigger()
     assert w.project is p and w.episode_list.count() == 3
-    assert "Could not clear Show S1" in w.banner.text() and "file is locked" in w.banner.text()
-    assert load_project(w.season).episodes["E1.mkv"].cuts == p.episodes["E1.mkv"].cuts
-
-
-def test_clear_folder_on_unreachable_drive_keeps_cuts(qtbot, data_dir, window_with_project, monkeypatch):
-    w, p = window_with_project
-    p.episodes["E1.mkv"].cuts = [Cut("a", 0, 90)]
-    w._autosave()
-    folder = Path(p.folder)
-    away = folder.rename(folder.with_name("unplugged"))
-    _answer_clear(monkeypatch, True)
+    assert "disk is full" in w.banner.text() and "stays open" in w.banner.text()
+    monkeypatch.setattr(main_window, "save_project", save)
     w.action_clear.trigger()
-    assert w.project is p and "Could not clear Show S1" in w.banner.text()
-    assert (away / "oped-project.json").exists()
+    assert w.project is None and w.banner_frame.isHidden()
 
 
-def test_clear_folder_with_unreadable_project_passes_no_counts(qtbot, tmp_path, data_dir, monkeypatch):
-    season = tmp_path / "season"
+def test_failed_save_does_not_carry_over_to_the_next_folder(tmp_path, data_dir, window, monkeypatch):
+    first, second = tmp_path / "A", tmp_path / "B"
+    for d in (first, second):
+        d.mkdir()
+        (d / "E1.mkv").write_bytes(b"")
+    window.open_folder(first)
+    monkeypatch.setattr(main_window, "save_project", raise_(PermissionError(13, "disk is full")))
+    window._autosave()
+    window.open_folder(second)
+    window.action_clear.trigger()  # nothing was changed in B, so nothing keeps it open
+    assert window.project is None
+
+
+# ---------------------------------------------------------------- open files
+
+def _names(w):
+    return [w.episode_list.item(i).data(Qt.UserRole) for i in range(w.episode_list.count())]
+
+
+def _saved_season(tmp_path):
+    """E1-E4; E1 holds the reference, every episode has a high-confidence proposal."""
+    season = tmp_path / "Show S1"
     season.mkdir()
-    (season / "E1.mkv").write_bytes(b"")
-    (season / "oped-project.json").write_text("{}", encoding="utf-8")
-    monkeypatch.setattr(main_window, "load_project", raise_(PermissionError(13, "file is locked")))
-    w = MainWindow()
+    p = Project(season, [Reference("r", "OP", "OP 1", "E1.mkv", 0, 90)], {})
+    for i in range(1, 5):
+        (season / f"E{i}.mkv").write_bytes(b"")
+        p.episodes[f"E{i}.mkv"] = EpisodeState(f"E{i}.mkv", [Cut(f"c{i}", 0, 90, "proposed", "r", 0.95)])
+    main_window.save_project(p)
+    return season
+
+
+@pytest.fixture
+def window(qtbot, data_dir, monkeypatch):
+    monkeypatch.setattr(main_window, "find_tools", lambda ffmpeg=None, ffprobe=None: "TOOLS")
+    monkeypatch.setattr(main_window, "confirm_quit_while_busy", lambda *a: True)
+    w = MainWindow(player=FakePlayer())
     qtbot.addWidget(w)
-    w.open_folder(season)
-    asked = _answer_clear(monkeypatch, True)
-    w.action_clear.trigger()
-    assert asked == [("season", None)]
-    assert w.season is None and not (season / "oped-project.json").exists()
+    yield w
+    QThreadPool.globalInstance().waitForDone(10000)
 
 
-@pytest.mark.parametrize("press,expected", [("Cancel", False), ("Clear folder", True), (None, False)])
-def test_confirm_clear_dialog(qtbot, press, expected):
-    from PySide6.QtCore import QTimer
-    from PySide6.QtWidgets import QApplication
+def test_open_files_shows_and_changes_only_those(tmp_path, window):
+    season = _saved_season(tmp_path)
+    window.open_files([season / "E3.mkv", season / "E2.mkv"])
+    assert _names(window) == ["E2.mkv", "E3.mkv"]
+    assert [ep.video.name for ep in window.season.episodes] == ["E2.mkv", "E3.mkv"]
+    assert "Show S1" in window.windowTitle() and "2 of 4" in window.windowTitle()
+    window.approve_all_high()
+    window._on_cuts_changed()
+    assert _names(window) == ["E2.mkv", "E3.mkv"]
+    window.action_clear.trigger()
+    window.open_folder(season)  # the others are untouched, not lost
+    assert _names(window) == ["E1.mkv", "E2.mkv", "E3.mkv", "E4.mkv"]
+    assert [st.cuts[0].status for st in window.project.episodes.values()] == [
+        "proposed", "approved", "approved", "proposed"]
 
+
+def test_open_files_reselecting_an_episode_loads_it(tmp_path, window, monkeypatch):
+    season = _saved_season(tmp_path)
+    monkeypatch.setattr(main_window, "probe", raise_(OSError("not a video")))
+    window.open_folder(season)
+    window.episode_list.setCurrentRow(1)
+    window.open_files([season / "E2.mkv", season / "E3.mkv"])
+    assert window.episode_list.currentItem() is None and window.player.loaded is None
+    window.episode_list.setCurrentRow(0)
+    assert window.player.loaded == season / "E2.mkv"
+
+
+def test_open_files_refuses_mixed_folders_and_non_videos(tmp_path, window):
+    season = _saved_season(tmp_path)
+    window.open_folder(season)
+    p = window.project
+    other = tmp_path / "Other"
+    other.mkdir()
+    (other / "X1.mkv").write_bytes(b"")
+    (season / "notes.txt").write_text("", encoding="utf-8")
+    window.open_files([season / "E1.mkv", other / "X1.mkv"])
+    assert window.project is p and "same folder" in window.banner.text()
+    window.open_files([season / "notes.txt"])
+    assert window.project is p and "No video files" in window.banner.text()
+    window.open_files([])  # the dialog was cancelled
+    assert window.project is p
+
+
+def test_open_files_dialog_offers_videos(tmp_path, window, monkeypatch):
+    season = _saved_season(tmp_path)
+    asked = []
+
+    def pick(parent, title, folder, filters):
+        asked.append(filters)
+        return [str(season / "E4.mkv")], ""
+
+    monkeypatch.setattr(main_window.QFileDialog, "getOpenFileNames", pick)
+    window.action_open_files.trigger()
+    assert _names(window) == ["E4.mkv"]
+    assert all(f"*{ext}" in asked[0] for ext in (".mkv", ".mp4", ".m4v", ".webm", ".mov"))
+
+
+def test_open_files_scan_uses_a_reference_from_an_unselected_episode(qtbot, tmp_path, window, monkeypatch):
+    season = _saved_season(tmp_path)
+    window.open_files([season / "E2.mkv"])
     seen = {}
 
-    def answer():
-        box = QApplication.activeModalWidget()
-        seen["text"], seen["default"] = box.text(), box.defaultButton().text()
-        if press is None:
-            qtbot.keyClick(box, Qt.Key_Escape)
-        else:
-            next(b for b in box.buttons() if b.text() == press).click()
+    def fake_features(tools, s, cache):
+        seen["readable"] = [ep.video.name for ep in s.episodes]
+        return lambda name: None
 
-    QTimer.singleShot(0, answer)
-    assert main_window.confirm_clear(None, "Show <b>S1</b>", (1, 1)) is expected
-    assert seen["default"] == "Cancel"
-    assert 'Clear "Show <b>S1</b>"?' in seen["text"]
-    assert "1 saved cut and 1 marked opening/ending." in seen["text"]
-    assert "Your video files are not touched." in seen["text"]
+    def fake_scan(project, feats, progress, duration=None, files=None):
+        seen["files"] = files
+        project.episodes["E2.mkv"].flags = ["No OP 1 found"]
 
-
-def test_clear_text_plural_and_unreadable():
-    assert "24 saved cuts and 2 marked openings/endings." in main_window.clear_text("S", (24, 2))
-    assert "0 saved cuts and 0 marked openings/endings." in main_window.clear_text("S", (0, 0))
-    assert "which could not be read" in main_window.clear_text("S", None)
+    monkeypatch.setattr(main_window, "make_feature_source", fake_features)
+    monkeypatch.setattr(main_window, "scan", fake_scan)
+    window.start_scan()
+    qtbot.waitUntil(lambda: not window._busy, timeout=5000)
+    assert seen["readable"] == ["E1.mkv", "E2.mkv", "E3.mkv", "E4.mkv"]
+    assert seen["files"] == ["E2.mkv"] and _names(window) == ["E2.mkv"]
+    assert "1 episodes, 1 flagged" in window.statusBar().currentMessage()

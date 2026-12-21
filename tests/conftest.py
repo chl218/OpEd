@@ -94,6 +94,8 @@ def window_with_project(qtbot, tmp_path, monkeypatch):
     from oped.gui import main_window
 
     monkeypatch.setattr(main_window, "find_tools", lambda ffmpeg=None, ffprobe=None: "TOOLS")
+    # A test that fails while the window is busy must not hang in the quit question.
+    monkeypatch.setattr(main_window, "confirm_quit_while_busy", lambda *a: True)
     season = tmp_path / "Show S1"
     season.mkdir()
     for n in ("E1.mkv", "E2.mkv", "E3.mkv"):

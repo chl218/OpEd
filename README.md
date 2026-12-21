@@ -26,7 +26,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
 
 ## Workflow
 
-1. Open folder: choose the season folder (episodes at its top level; subfolders are not scanned for episodes).
+1. Open folder: choose the season folder (episodes at its top level; subfolders are not scanned for episodes). Or Open files: choose some of its episodes. Only those are listed, scanned, approved and exported; the folder's other episodes keep their saved cuts, and a reference in one of them is still used.
 2. Optional: mark the OP/ED in one episode. Select the episode and add a cut (Ctrl+N). It asks for OP, ED or a plain cut (and a label); an OP or ED becomes the reference for the other episodes straight away. Set its start and end (I/O, or type times). "Mark as reference" turns an existing cut into one.
 3. Scan: OpEd fingerprints the audio and looks for the reference in every other episode. Each hit becomes a proposed cut. Candidate references found automatically are shown for you to confirm before the scan runs.
    - A hit grows past the reference (up to 60 s at each end) while the episode carries the same audio as the reference episode, so marking only part of an OP/ED still finds all of it elsewhere. The reference's own cut stays as you marked it.
@@ -36,7 +36,7 @@ If ffmpeg is not on PATH the app tells you and offers a "Choose ffmpeg..." butto
    - Your decisions survive a re-scan: approved, rejected and hand-added cuts are kept, and so is a proposed cut whose times you changed. Changing the times of a reference's own cut moves the reference too.
    - Deleting a reference's own cut deletes the reference (after a confirmation). Its unreviewed proposals in other episodes are removed; approved, rejected and edited cuts from it stay as hand-added cuts.
 5. Export: pick the episodes. Only approved cuts are applied. Episodes with no approved cut are copied unchanged.
-6. Optional: Clear folder closes the season and erases its saved cuts, decisions and marked openings/endings (after a confirmation; it cannot be undone). Opening the folder again starts from nothing. Videos, subtitles, trimmed copies and cached fingerprints are not touched, so a new scan stays fast. To keep your cuts, just open another folder instead.
+6. Clear folder closes the season. Your cuts, decisions and references stay saved in `oped-project.json`, so opening the folder again brings them back.
 
 ### Keyboard shortcuts
 

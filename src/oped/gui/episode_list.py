@@ -1,6 +1,8 @@
 """Episode list widget with per-episode status badges."""
 from __future__ import annotations
 
+from typing import Collection
+
 from PySide6.QtCore import Qt
 from PySide6.QtWidgets import QListWidget, QListWidgetItem
 
@@ -33,12 +35,15 @@ class EpisodeList(QListWidget):
     def set_sidecars(self, sidecars: dict[str, list[str]]) -> None:
         self._sidecars = sidecars
 
-    def refresh(self, project: Project) -> None:
+    def refresh(self, project: Project, files: Collection[str] | None = None) -> None:
+        """List the project's episodes, or only ``files``."""
         cur = self.currentItem()
         current = cur.data(Qt.UserRole) if cur else None
         self.blockSignals(True)
         self.clear()
         for name in project.episodes:
+            if files is not None and name not in files:
+                continue
             badges = badge_text(project, name)
             item = QListWidgetItem(f"{name}  {badges}" if badges else name)
             item.setData(Qt.UserRole, name)

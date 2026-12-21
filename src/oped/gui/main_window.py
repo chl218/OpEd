@@ -4,6 +4,7 @@ from __future__ import annotations
 import copy
 import dataclasses
 import hashlib
+import os
 import shutil
 import threading
 import time
@@ -35,13 +36,13 @@ from PySide6.QtWidgets import (
     QWidget,
 )
 
-from ..discovery import Season, discover
+from ..discovery import VIDEO_EXTS, Season, discover
 from ..export import (EpisodeResult, OutputFolderError, existing_outputs, export_episode,
                       export_season, output_folder)
 from ..fingerprint import default_cache_dir
 from ..media import Tools, ToolsMissing, find_tools, probe, run
-from ..project import (EpisodeState, Project, Reference, confidence_level, delete_project,
-                       load_project, local_path, project_path, save_project)
+from ..project import (EpisodeState, Project, Reference, confidence_level, load_project,
+                       local_path, project_path, save_project)
 from ..scan import make_feature_source, reference_candidates, scan
 from .cut_panel import PLAY_TEXT, STOP_TEXT, CutPanel, format_time
 from .episode_list import EpisodeList
@@ -232,33 +233,6 @@ def ask_fallback(parent, file: str, msg: str) -> str:
     return buttons.get(box.clickedButton(), "skip")
 
 
-def clear_text(name: str, counts: tuple[int, int] | None) -> str:
-    """What clearing the folder erases. ``counts`` is (cuts, references), or None when the
-    saved project could not be read."""
-    if counts is None:
-        what = ("This erases the saved cuts and marked openings/endings, which could not "
-                "be read.")
-    else:
-        cuts, refs = counts
-        what = (f"This erases {cuts} saved cut{'' if cuts == 1 else 's'} and {refs} marked "
-                f"{'opening/ending' if refs == 1 else 'openings/endings'}.")
-    return f'Clear "{name}"?\n\n{what} It cannot be undone.\nYour video files are not touched.'
-
-
-def confirm_clear(parent, name: str, counts: tuple[int, int] | None) -> bool:
-    """True to erase the folder's saved project and close it."""
-    box = QMessageBox(parent)
-    box.setWindowTitle("Clear folder")
-    box.setTextFormat(Qt.PlainText)
-    box.setText(clear_text(name, counts))
-    clear = box.addButton("Clear folder", QMessageBox.DestructiveRole)
-    cancel = box.addButton("Cancel", QMessageBox.RejectRole)
-    box.setDefaultButton(cancel)
-    box.setEscapeButton(cancel)
-    box.exec()
-    return box.clickedButton() is clear
-
-
 def confirm_quit_while_busy(parent, task: str) -> bool:
     """True to quit anyway while background work runs, False to keep the window open."""
     box = QMessageBox(parent)
@@ -320,7 +294,9 @@ class MainWindow(QMainWindow):
         super().__init__()
         self.setWindowTitle("OpEd")
         self.tools: Tools | None = None
-        self.season: Season | None = None
+        self.season: Season | None = None  # the open episodes: the folder's, or the chosen files
+        self._folder_season: Season | None = None  # every episode in the folder
+        self._files: list[str] | None = None  # the chosen file names, None for a whole folder
         self.project: Project | None = None
         self._tools_error = ""
         self._tools_refusal = ""
@@ -332,6 +308,7 @@ class MainWindow(QMainWindow):
         self._worker: Worker | None = None
         self._feats = None
         self._export_ctx: dict = {}
+        self._save_failed = False  # the last save failed: the project has unsaved changes
         self._closed = False  # set once the window closed; late worker signals are ignored
         self._cancel = threading.Event()
         self.summary_dialog: QMessageBox | None = None
@@ -388,9 +365,10 @@ class MainWindow(QMainWindow):
         bar.setMovable(False)
         self.addToolBar(bar)
         self.action_open = QAction("Open folder", self)
+        self.action_open_files = QAction("Open files", self)
+        self.action_open_files.setToolTip("Open some of a folder's episodes instead of all")
         self.action_clear = QAction("Clear folder", self)
-        self.action_clear.setToolTip("Erase this folder's saved cuts and marked "
-                                     "openings/endings, and close it. Videos are not touched.")
+        self.action_clear.setToolTip("Close this folder. Your cuts stay saved with it.")
         self.action_scan = QAction("Scan", self)
         self.action_approve = QAction("Approve all high", self)
         self.action_approve.setToolTip(
@@ -399,12 +377,13 @@ class MainWindow(QMainWindow):
             "60 s placeholders.")
         self.action_export = QAction("Export", self)
         self.action_open.triggered.connect(self._choose_folder)
+        self.action_open_files.triggered.connect(self._choose_files)
         self.action_clear.triggered.connect(self.clear_folder)
         self.action_scan.triggered.connect(self.start_scan)
         self.action_approve.triggered.connect(self.approve_all_high)
         self.action_export.triggered.connect(self.start_export)
-        for a in (self.action_open, self.action_clear, self.action_scan, self.action_approve,
-                  self.action_export):
+        for a in (self.action_open, self.action_open_files, self.action_clear, self.action_scan,
+                  self.action_approve, self.action_export):
             bar.addAction(a)
 
         self._shortcuts: dict[str, object] = {}
@@ -498,6 +477,7 @@ class MainWindow(QMainWindow):
         self.action_export.setEnabled(has_work)
         self.action_approve.setEnabled(has_work)
         self.action_open.setEnabled(not self._busy)
+        self.action_open_files.setEnabled(not self._busy)
         self.action_clear.setEnabled(self.season is not None and not self._busy)
 
     # ---- folder / project ----
@@ -506,41 +486,73 @@ class MainWindow(QMainWindow):
         if d:
             self.open_folder(Path(d))
 
+    def _choose_files(self) -> None:
+        start = str(self.season.folder) if self.season is not None else ""
+        patterns = " ".join(f"*{ext}" for ext in sorted(VIDEO_EXTS))
+        files, _ = QFileDialog.getOpenFileNames(self, "Open episodes", start, f"Videos ({patterns})")
+        self.open_files([Path(f) for f in files])
+
+    def open_files(self, paths: list[Path]) -> None:
+        """Open only these episodes. They share their folder's project, so the cuts of the
+        folder's other episodes are kept; those episodes are just not shown or changed."""
+        if self._busy or not paths:
+            return
+        videos = [Path(p) for p in paths if Path(p).suffix.lower() in VIDEO_EXTS]
+        if not videos:
+            self._set_task_notice("No video files selected.")
+            return
+        if len({os.path.normcase(v.parent) for v in videos}) > 1:
+            self._set_task_notice("Choose files from the same folder: a season is one folder.")
+            return
+        self._open(videos[0].parent, {os.path.normcase(v.name) for v in videos})
+
     def open_folder(self, path: Path) -> None:
+        self._open(Path(path), None)
+
+    def _open(self, path: Path, only: set[str] | None) -> None:
+        """Open a folder, or ``only`` some of its videos (names as ``os.path.normcase``)."""
         if self._busy:
             return
-        self.player.stop()
         if self._save_timer.isActive():
             self._save_timer.stop()
             self._autosave()
         self._notices = []
         self._episode_notice = ""
         self._task_notice = ""
+        # Nothing stays selected: the same name in the new list would look selected with
+        # no episode loaded, and clicking it would do nothing.
+        self.episode_list.clear()
         self.cut_panel.clear()
-        path = Path(path)
+        self.player.unload()
+        self._files = None
+        self._save_failed = False
         try:
-            self.season = discover(path)
+            self.season = self._folder_season = discover(path)
         except OSError as e:
-            self.season = None
+            self.season = self._folder_season = None
             self.project = None
-            self.episode_list.clear()
             self._notices.append(f"Could not read folder {path}: {e}")
             self._update_actions()
             self._update_banner()
             return
+        title = f"OpEd - {path.name}"
+        if only is not None:
+            chosen = [ep for ep in self.season.episodes if os.path.normcase(ep.video.name) in only]
+            title += f" ({len(chosen)} of {len(self.season.episodes)} episodes)"
+            self.season = dataclasses.replace(self.season, episodes=chosen)
+            self._files = [ep.video.name for ep in chosen]
         if not self.season.episodes:
             self._notices.append(f"No video files found in {path}.")
         try:
-            self.project = load_project(self.season)
+            self.project = load_project(self._folder_season)
         except OSError as e:
             # Locked, offline, permission denied: the file may be fine. Attach no project,
             # so no autosave can replace it; the user reopens the folder to retry.
             self.project = None
-            self.episode_list.clear()
             self._notices.append(
                 f"Could not read the project file ({e}). The project is not loaded and "
                 "changes are not saved; fix the problem and open the folder again.")
-            self.setWindowTitle(f"OpEd - {path.name}")
+            self.setWindowTitle(title)
             self._update_actions()
             self._update_banner()
             self.project_changed.emit()
@@ -554,35 +566,29 @@ class MainWindow(QMainWindow):
         self.episode_list.set_sidecars(
             {ep.video.name: [s.name for s in ep.sidecars] for ep in self.season.episodes}
         )
-        self.episode_list.refresh(self.project)
-        self.setWindowTitle(f"OpEd - {path.name}")
+        self._refresh_list()
+        self.setWindowTitle(title)
         self._update_actions()
         self._update_banner()
         self.project_changed.emit()
 
+    def _refresh_list(self) -> None:
+        self.episode_list.refresh(self.project, self._files)
+
     def clear_folder(self) -> None:
-        """Erase the open folder's saved project (after asking) and close the folder."""
+        """Close the open folder. Its cuts stay saved; opening it again brings them back."""
         if self._busy or self.season is None:
             return
-        folder = Path(self.season.folder)
-        name = folder.name or str(folder)  # a drive root has no name
-        counts = None
-        if self.project is not None:
-            counts = (sum(len(st.cuts) for st in self.project.episodes.values()),
-                      len(self.project.references))
-        if not confirm_clear(self, name, counts):
-            return
         self.player.stop()
-        self._save_timer.stop()  # a pending autosave would write the cuts back
-        try:
-            delete_project(folder)
-        except OSError as e:
-            if self.project is not None:
-                self._autosave()
-            self._set_task_notice(f"Could not clear {name}: {e}. The folder stays open.")
-            return
-        self.season = None
-        self.project = None
+        if self._save_timer.isActive() or self._save_failed:
+            self._save_timer.stop()
+            self._autosave()
+            if self._save_failed:
+                self._set_task_notice("The folder stays open, so the unsaved changes are not lost.")
+                return
+        name = Path(self.season.folder).name or str(self.season.folder)
+        self.season = self._folder_season = self.project = None
+        self._files = None
         self._feats = None
         self._notices = []
         self._episode_notice = ""
@@ -592,7 +598,7 @@ class MainWindow(QMainWindow):
         self.cut_panel.clear()
         self.player.unload()
         self.setWindowTitle("OpEd")
-        self.statusBar().showMessage(f"Cleared {name}.", 10000)
+        self.statusBar().showMessage(f"Closed {name}. Its cuts are saved.", 10000)
         self._update_actions()
         self._update_banner()
         self.project_changed.emit()
@@ -600,7 +606,7 @@ class MainWindow(QMainWindow):
     def _fresh_project(self) -> Project:
         assert self.season is not None
         project = Project(Path(self.season.folder), [], {})
-        for ep in self.season.episodes:
+        for ep in self._folder_season.episodes:
             project.episodes[ep.video.name] = EpisodeState(file=ep.video.name)
         return project
 
@@ -627,10 +633,12 @@ class MainWindow(QMainWindow):
         try:
             saved = save_project(self.project)
         except OSError as e:
+            self._save_failed = True
             self._notices = [n for n in self._notices if not n.startswith("Could not save")]
             self._notices.append(f"Could not save project: {e}")
             self._update_banner()
             return
+        self._save_failed = False
         before = list(self._notices)
         self._notices = [n for n in self._notices
                          if not n.startswith(("Could not save", "The season folder is not writable"))]
@@ -692,7 +700,7 @@ class MainWindow(QMainWindow):
             keep = self.episode_list.currentRow()
             self.episode_list.blockSignals(True)
             try:
-                self.episode_list.refresh(self.project)
+                self._refresh_list()
                 if keep >= 0:
                     self.episode_list.setCurrentRow(keep)
             finally:
@@ -798,7 +806,7 @@ class MainWindow(QMainWindow):
         """Re-read the project into the episode list and the cut panel."""
         if self.project is None:
             return
-        self.episode_list.refresh(self.project)
+        self._refresh_list()
         cp = self.cut_panel
         if cp.project is self.project and cp.file in self.project.episodes:
             keep = cp.selected
@@ -811,7 +819,8 @@ class MainWindow(QMainWindow):
         if not self._ready():
             return
         self._set_task_notice("")
-        feats = make_feature_source(self.tools, self.season, default_cache_dir())
+        # The whole folder: a reference may be in an episode that is not open.
+        feats = make_feature_source(self.tools, self._folder_season, default_cache_dir())
         self._feats = feats
         if any(r.confirmed for r in self.project.references):
             self._run_scan()
@@ -881,10 +890,10 @@ class MainWindow(QMainWindow):
 
     def _run_scan(self) -> None:
         snapshot = copy.deepcopy(self.project)
-        feats = self._feats
+        feats, files = self._feats, self._files
 
         def work(progress):
-            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None))
+            scan(snapshot, feats, progress, duration=getattr(feats, "duration", None), files=files)
             return snapshot
 
         self._set_busy("Scanning")
@@ -900,16 +909,22 @@ class MainWindow(QMainWindow):
         self._set_busy("")
         self._refresh_views()
         self.mark_dirty()
-        flagged = sum(1 for st in scanned.episodes.values() if st.flags)
+        done = [st for name, st in scanned.episodes.items() if self._is_open(name)]
+        flagged = sum(1 for st in done if st.flags)
         self.statusBar().showMessage(
-            f"Scan finished: {len(scanned.episodes)} episodes, {flagged} flagged.", 10000)
+            f"Scan finished: {len(done)} episodes, {flagged} flagged.", 10000)
+
+    def _is_open(self, name: str) -> bool:
+        return self._files is None or name in self._files
 
     # ---- approve ----
     def approve_all_high(self) -> None:
         if self.project is None or self._busy:
             return
         n = 0
-        for st in self.project.episodes.values():
+        for name, st in self.project.episodes.items():
+            if not self._is_open(name):
+                continue
             for c in st.cuts:
                 if c.status == "proposed" and confidence_level(c.confidence) in ("high", "manual"):
                     c.status = "approved"
