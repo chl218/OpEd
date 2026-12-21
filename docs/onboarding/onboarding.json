@@ -1,0 +1,2155 @@
+{
+ "meta": {
+  "title": "OpEd: onboarding guide",
+  "repo": "OpEd",
+  "commit": "b0be0a45ab1ce630e4c953ca5e0952a2198bbd26",
+  "generated": "2026-12-21",
+  "specs": [
+   "docs/superpowers/specs/2026-11-12-oped-design.md",
+   "docs/superpowers/specs/2026-12-20-playback-and-clear-design.md",
+   "docs/superpowers/specs/2026-12-21-faster-export-design.md",
+   "docs/superpowers/plans/2026-11-12-oped.md"
+  ],
+  "ignore_dirs": [
+   "tests",
+   "scripts",
+   "samples",
+   ".venv",
+   ".git"
+  ]
+ },
+ "glossary": [
+  {
+   "term": "season",
+   "definition": "One folder that holds the episodes of a show. The program opens one season at a time.",
+   "avoid": []
+  },
+  {
+   "term": "episode",
+   "definition": "One video file at the top level of the season folder.",
+   "avoid": []
+  },
+  {
+   "term": "OP",
+   "definition": "The opening: the title song that repeats in most episodes.",
+   "avoid": []
+  },
+  {
+   "term": "ED",
+   "definition": "The ending: the credits song that repeats in most episodes.",
+   "avoid": []
+  },
+  {
+   "term": "cut",
+   "definition": "A time span in one episode. The export removes the cut if its status is `approved`.",
+   "avoid": []
+  },
+  {
+   "term": "reference",
+   "definition": "An OP or ED that the user marked or confirmed in one episode. The scan looks for its audio in the other episodes.",
+   "avoid": []
+  },
+  {
+   "term": "proposed",
+   "definition": "The status of a cut that the user has not reviewed. The export ignores a proposed cut.",
+   "avoid": []
+  },
+  {
+   "term": "confidence",
+   "definition": "A number from 0 to 1 that says how well the audio matches. The limits are `HIGH` (0.85) and `WEAK` (0.65).",
+   "avoid": []
+  },
+  {
+   "term": "flag",
+   "definition": "A short text on an episode that tells the user about a problem, such as `No OP 1 found`.",
+   "avoid": []
+  },
+  {
+   "term": "fingerprint",
+   "definition": "A table of numbers that describes the audio of an episode. It has 10 rows for each second and 12 columns.",
+   "avoid": []
+  },
+  {
+   "term": "variant",
+   "definition": "A different edit of the same OP or ED. The scan finds it part by part and never gives it a high confidence.",
+   "avoid": []
+  },
+  {
+   "term": "gap",
+   "definition": "A black picture, a white picture or silence next to a cut. The scan moves the ends of a cut over the gap.",
+   "avoid": []
+  },
+  {
+   "term": "keyframe",
+   "definition": "A video frame that a decoder can read without other frames. A copy of video data can start only at a keyframe.",
+   "avoid": [
+    "I-frame"
+   ]
+  },
+  {
+   "term": "smart cut",
+   "definition": "The default way to cut video. It encodes only the frames between a cut and the next keyframe, and copies the rest.",
+   "avoid": []
+  },
+  {
+   "term": "piece",
+   "definition": "One part of a smart cut. The program encodes it or copies it, and then joins all pieces.",
+   "avoid": []
+  },
+  {
+   "term": "keep interval",
+   "definition": "A time span of the episode that stays in the output. It is the opposite of a cut.",
+   "avoid": []
+  },
+  {
+   "term": "TimeMap",
+   "definition": "The object that changes a time in the source file to a time in the output file.",
+   "avoid": []
+  },
+  {
+   "term": "sidecar",
+   "definition": "A subtitle file next to the video, such as `E01.en.srt`.",
+   "avoid": []
+  },
+  {
+   "term": "clip",
+   "definition": "An OP or ED that the export writes as its own video.",
+   "avoid": []
+  },
+  {
+   "term": "worker",
+   "definition": "A function that runs in a background thread while the window stays usable.",
+   "avoid": []
+  },
+  {
+   "term": "busy",
+   "definition": "The state of the window while a scan or an export runs. The user cannot change cuts in this state.",
+   "avoid": []
+  }
+ ],
+ "sections": {
+  "overview": [
+   {
+    "type": "p",
+    "text": "`OpEd` is a desktop program that removes the OP and the ED from the episodes of a season. It finds them by their audio. The user reviews each cut, and then the program writes trimmed copies. It never changes the original files."
+   },
+   {
+    "type": "p",
+    "text": "One person uses it on their own computer to watch a season without the repeated songs. The program runs from source with `uv run oped`."
+   },
+   {
+    "type": "list",
+    "items": [
+     "Open: the user selects a season folder, and the window lists its episodes.",
+     "Scan: the program finds each reference in the other episodes and proposes cuts.",
+     "Review: the user plays, changes, approves or rejects each cut.",
+     "Export: the program writes the results to the folder `<Season> (trimmed)`."
+    ]
+   },
+   {
+    "type": "p",
+    "text": "Note: this guide describes the working copy on 2026-12-21. The working copy has changes that commit `b0be0a4` does not have."
+   }
+  ],
+  "setup": [
+   {
+    "type": "steps",
+    "items": [
+     "Install `ffmpeg`. On Windows, run `winget install Gyan.FFmpeg`. On macOS, run `brew install ffmpeg`. On Debian or Ubuntu, run `sudo apt install ffmpeg`.",
+     "Open a new shell, so that `ffmpeg` and `ffprobe` are on PATH.",
+     "Install `uv`.",
+     "Clone the repository and go to its folder.",
+     "Run `uv sync`.",
+     "Run `uv run oped` to start the program.",
+     "Run `uv run pytest` to run the tests."
+    ]
+   },
+   {
+    "type": "p",
+    "text": "Not run by this guide. The commands come from `README.md`."
+   },
+   {
+    "type": "p",
+    "text": "Note: the tests that need media files do not run if `ffmpeg` is missing. Such a test run does not prove anything."
+   }
+  ],
+  "architecture": [
+   {
+    "type": "p",
+    "text": "The code has 2 packages. `oped` holds the core and does not import Qt. `oped.gui` holds the PySide6 window and calls the core."
+   },
+   {
+    "type": "graph",
+    "id": "arch",
+    "title": "Parts of the program and how they connect",
+    "direction": "TB",
+    "nodes": [
+     {
+      "id": "gui",
+      "label": "gui: window, player, time bar"
+     },
+     {
+      "id": "workers",
+      "label": "gui.workers: background thread"
+     },
+     {
+      "id": "scan",
+      "label": "scan, matching, gaps: find the OP and ED"
+     },
+     {
+      "id": "fp",
+      "label": "fingerprint: audio to numbers"
+     },
+     {
+      "id": "export",
+      "label": "export, cutter, subs: write the copies"
+     },
+     {
+      "id": "timeline",
+      "label": "timeline: cut arithmetic"
+     },
+     {
+      "id": "project",
+      "label": "project: cuts and decisions"
+     },
+     {
+      "id": "disc",
+      "label": "discovery: files of a season"
+     },
+     {
+      "id": "media",
+      "label": "media: runs ffmpeg and ffprobe"
+     },
+     {
+      "id": "ff",
+      "label": "ffmpeg and ffprobe (external)"
+     }
+    ],
+    "edges": [
+     {
+      "from": "gui",
+      "to": "disc",
+      "label": "opens a season"
+     },
+     {
+      "from": "gui",
+      "to": "project",
+      "label": "reads and saves"
+     },
+     {
+      "from": "gui",
+      "to": "workers",
+      "label": "starts scan and export"
+     },
+     {
+      "from": "workers",
+      "to": "scan",
+      "label": "runs"
+     },
+     {
+      "from": "workers",
+      "to": "export",
+      "label": "runs"
+     },
+     {
+      "from": "scan",
+      "to": "fp",
+      "label": "gets fingerprints"
+     },
+     {
+      "from": "scan",
+      "to": "project",
+      "label": "writes proposed cuts"
+     },
+     {
+      "from": "fp",
+      "to": "media",
+      "label": "decodes audio"
+     },
+     {
+      "from": "export",
+      "to": "timeline",
+      "label": "calculates times"
+     },
+     {
+      "from": "export",
+      "to": "project",
+      "label": "reads approved cuts"
+     },
+     {
+      "from": "export",
+      "to": "media",
+      "label": "cuts and joins"
+     },
+     {
+      "from": "gui",
+      "to": "media",
+      "label": "probes and shows frames"
+     },
+     {
+      "from": "media",
+      "to": "ff",
+      "label": "starts"
+     }
+    ]
+   },
+   {
+    "type": "p",
+    "text": "The window gives a worker a copy of the project. The worker never sees the live project. The window copies the results back when the worker ends."
+   }
+  ],
+  "dependencies": [
+   {
+    "type": "table",
+    "headers": [
+     "Package",
+     "Role",
+     "What it does"
+    ],
+    "rows": [
+     [
+      "`PySide6`",
+      "runtime",
+      "Gives the window, the video player and the background threads."
+     ],
+     [
+      "`numpy`",
+      "runtime",
+      "Does the arithmetic on fingerprints and audio levels."
+     ],
+     [
+      "`av`",
+      "runtime",
+      "Reads and writes subtitle packets. This package is PyAV."
+     ],
+     [
+      "`pysubs2`",
+      "runtime",
+      "Reads and writes text subtitle files."
+     ],
+     [
+      "`platformdirs`",
+      "runtime",
+      "Gives the folders for user data and for the cache."
+     ],
+     [
+      "`pytest`, `pytest-qt`",
+      "development",
+      "Run the tests, also for the window."
+     ],
+     [
+      "`hatchling`",
+      "build",
+      "Builds the package."
+     ],
+     [
+      "`ffmpeg`, `ffprobe`",
+      "external programs",
+      "Read, cut, encode and join media. The user installs them."
+     ]
+    ]
+   },
+   {
+    "type": "graph",
+    "id": "deps",
+    "title": "Internal imports",
+    "direction": "LR",
+    "nodes": [
+     {
+      "id": "app",
+      "label": "app"
+     },
+     {
+      "id": "cut_panel",
+      "label": "cut_panel"
+     },
+     {
+      "id": "cutter",
+      "label": "cutter"
+     },
+     {
+      "id": "discovery",
+      "label": "discovery"
+     },
+     {
+      "id": "episode_list",
+      "label": "episode_list"
+     },
+     {
+      "id": "export",
+      "label": "export"
+     },
+     {
+      "id": "fingerprint",
+      "label": "fingerprint"
+     },
+     {
+      "id": "gaps",
+      "label": "gaps"
+     },
+     {
+      "id": "main_window",
+      "label": "main_window"
+     },
+     {
+      "id": "matching",
+      "label": "matching"
+     },
+     {
+      "id": "media",
+      "label": "media"
+     },
+     {
+      "id": "player",
+      "label": "player"
+     },
+     {
+      "id": "progress",
+      "label": "progress"
+     },
+     {
+      "id": "project",
+      "label": "project"
+     },
+     {
+      "id": "scan",
+      "label": "scan"
+     },
+     {
+      "id": "section",
+      "label": "section"
+     },
+     {
+      "id": "subs",
+      "label": "subs"
+     },
+     {
+      "id": "thumb_loader",
+      "label": "thumb_loader"
+     },
+     {
+      "id": "thumbs",
+      "label": "thumbs"
+     },
+     {
+      "id": "timeline",
+      "label": "timeline"
+     },
+     {
+      "id": "timeline_bar",
+      "label": "timeline_bar"
+     },
+     {
+      "id": "workers",
+      "label": "workers"
+     }
+    ],
+    "edges": [
+     {
+      "from": "app",
+      "to": "main_window"
+     },
+     {
+      "from": "main_window",
+      "to": "discovery"
+     },
+     {
+      "from": "main_window",
+      "to": "export"
+     },
+     {
+      "from": "main_window",
+      "to": "fingerprint"
+     },
+     {
+      "from": "main_window",
+      "to": "media"
+     },
+     {
+      "from": "main_window",
+      "to": "progress"
+     },
+     {
+      "from": "main_window",
+      "to": "project"
+     },
+     {
+      "from": "main_window",
+      "to": "scan"
+     },
+     {
+      "from": "main_window",
+      "to": "cut_panel"
+     },
+     {
+      "from": "main_window",
+      "to": "episode_list"
+     },
+     {
+      "from": "main_window",
+      "to": "player"
+     },
+     {
+      "from": "main_window",
+      "to": "section"
+     },
+     {
+      "from": "main_window",
+      "to": "thumb_loader"
+     },
+     {
+      "from": "main_window",
+      "to": "timeline_bar"
+     },
+     {
+      "from": "main_window",
+      "to": "workers"
+     },
+     {
+      "from": "cut_panel",
+      "to": "project"
+     },
+     {
+      "from": "cut_panel",
+      "to": "scan"
+     },
+     {
+      "from": "cut_panel",
+      "to": "player"
+     },
+     {
+      "from": "cut_panel",
+      "to": "section"
+     },
+     {
+      "from": "cut_panel",
+      "to": "timeline_bar"
+     },
+     {
+      "from": "episode_list",
+      "to": "project"
+     },
+     {
+      "from": "player",
+      "to": "media"
+     },
+     {
+      "from": "thumb_loader",
+      "to": "media"
+     },
+     {
+      "from": "thumb_loader",
+      "to": "thumbs"
+     },
+     {
+      "from": "thumb_loader",
+      "to": "workers"
+     },
+     {
+      "from": "timeline_bar",
+      "to": "project"
+     },
+     {
+      "from": "timeline_bar",
+      "to": "thumbs"
+     },
+     {
+      "from": "export",
+      "to": "cutter"
+     },
+     {
+      "from": "export",
+      "to": "discovery"
+     },
+     {
+      "from": "export",
+      "to": "media"
+     },
+     {
+      "from": "export",
+      "to": "project"
+     },
+     {
+      "from": "export",
+      "to": "subs"
+     },
+     {
+      "from": "export",
+      "to": "timeline"
+     },
+     {
+      "from": "cutter",
+      "to": "media"
+     },
+     {
+      "from": "cutter",
+      "to": "timeline"
+     },
+     {
+      "from": "subs",
+      "to": "media"
+     },
+     {
+      "from": "subs",
+      "to": "timeline"
+     },
+     {
+      "from": "scan",
+      "to": "discovery"
+     },
+     {
+      "from": "scan",
+      "to": "fingerprint"
+     },
+     {
+      "from": "scan",
+      "to": "matching"
+     },
+     {
+      "from": "scan",
+      "to": "media"
+     },
+     {
+      "from": "scan",
+      "to": "project"
+     },
+     {
+      "from": "scan",
+      "to": "gaps"
+     },
+     {
+      "from": "gaps",
+      "to": "fingerprint"
+     },
+     {
+      "from": "gaps",
+      "to": "media"
+     },
+     {
+      "from": "matching",
+      "to": "fingerprint"
+     },
+     {
+      "from": "matching",
+      "to": "project"
+     },
+     {
+      "from": "fingerprint",
+      "to": "media"
+     },
+     {
+      "from": "project",
+      "to": "discovery"
+     },
+     {
+      "from": "thumbs",
+      "to": "media"
+     }
+    ],
+    "caption": "The core modules never import a `gui` module. There are no circular imports."
+   }
+  ],
+  "workflows": [
+   {
+    "type": "p",
+    "text": "This workflow runs when the user starts the program, opens a folder and selects an episode."
+   },
+   {
+    "type": "graph",
+    "id": "wf_open",
+    "title": "Workflow: open a season",
+    "trace": true,
+    "entry": "main",
+    "nodes": [
+     {
+      "id": "main",
+      "label": "app.main",
+      "file": "src/oped/gui/app.py",
+      "line": 7,
+      "symbol": "main",
+      "summary": "Starts Qt and shows the window. At the end it waits for the last worker.",
+      "outputs": "Exit code."
+     },
+     {
+      "id": "init",
+      "label": "MainWindow.__init__",
+      "file": "src/oped/gui/main_window.py",
+      "line": 363,
+      "symbol": "MainWindow.__init__",
+      "summary": "Builds the window and connects the signals of its parts."
+     },
+     {
+      "id": "choose",
+      "label": "MainWindow._choose_folder",
+      "file": "src/oped/gui/main_window.py",
+      "line": 612,
+      "symbol": "MainWindow._choose_folder",
+      "summary": "Asks the user for a folder."
+     },
+     {
+      "id": "ofolder",
+      "label": "MainWindow.open_folder",
+      "file": "src/oped/gui/main_window.py",
+      "line": 637,
+      "symbol": "MainWindow.open_folder",
+      "summary": "Opens a complete folder. `open_files` is the same for selected episodes.",
+      "inputs": "Folder path."
+     },
+     {
+      "id": "open",
+      "label": "MainWindow._open",
+      "file": "src/oped/gui/main_window.py",
+      "line": 640,
+      "symbol": "MainWindow._open",
+      "summary": "Saves pending changes, clears the window and loads the new season. It shows a banner if it cannot read a file.",
+      "inputs": "Folder path, and the selected names or `None`."
+     },
+     {
+      "id": "discover",
+      "label": "discover",
+      "file": "src/oped/discovery.py",
+      "line": 64,
+      "symbol": "discover",
+      "summary": "Lists the videos in natural order. It gives each sidecar to exactly one video.",
+      "inputs": "Folder path.",
+      "outputs": "A `Season`."
+     },
+     {
+      "id": "load",
+      "label": "load_project",
+      "file": "src/oped/project.py",
+      "line": 131,
+      "symbol": "load_project",
+      "summary": "Reads the saved project or makes an empty one. It raises `OSError` if it cannot read the file.",
+      "inputs": "A `Season`.",
+      "outputs": "A `Project`."
+     },
+     {
+      "id": "ppath",
+      "label": "project_path",
+      "file": "src/oped/project.py",
+      "line": 118,
+      "symbol": "project_path",
+      "summary": "Finds the saved file: in the season folder or in the user data folder. The newer file wins."
+     },
+     {
+      "id": "rlist",
+      "label": "MainWindow._refresh_list",
+      "file": "src/oped/gui/main_window.py",
+      "line": 704,
+      "symbol": "MainWindow._refresh_list",
+      "summary": "Updates the episode list and the status list."
+     },
+     {
+      "id": "elist",
+      "label": "EpisodeList.refresh",
+      "file": "src/oped/gui/episode_list.py",
+      "line": 43,
+      "symbol": "EpisodeList.refresh",
+      "summary": "Shows the names of the open episodes."
+     },
+     {
+      "id": "sel",
+      "label": "MainWindow._on_episode_selected",
+      "file": "src/oped/gui/main_window.py",
+      "line": 815,
+      "symbol": "MainWindow._on_episode_selected",
+      "summary": "Loads the selected episode into the player, the cut panel and the time bar.",
+      "inputs": "Episode name."
+     },
+     {
+      "id": "probe",
+      "label": "probe",
+      "file": "src/oped/media.py",
+      "line": 206,
+      "symbol": "probe",
+      "summary": "Runs `ffprobe` and reads the streams, chapters and duration.",
+      "inputs": "File path.",
+      "outputs": "A `MediaInfo`."
+     },
+     {
+      "id": "pload",
+      "label": "Player.load",
+      "file": "src/oped/gui/player.py",
+      "line": 127,
+      "symbol": "Player.load",
+      "summary": "Opens the video in the player."
+     },
+     {
+      "id": "setep",
+      "label": "CutPanel.set_episode",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 269,
+      "symbol": "CutPanel.set_episode",
+      "summary": "Shows the cuts of the episode as rows and on the time bar."
+     },
+     {
+      "id": "thumbs",
+      "label": "ThumbLoader.load",
+      "file": "src/oped/gui/thumb_loader.py",
+      "line": 45,
+      "symbol": "ThumbLoader.load",
+      "summary": "Loads the still frames for the time bar in a worker."
+     }
+    ],
+    "edges": [
+     {
+      "from": "main",
+      "to": "init",
+      "label": "makes"
+     },
+     {
+      "from": "init",
+      "to": "choose",
+      "label": "Open button",
+      "status": "unverified",
+      "reason": "The signal of the Open action calls this method."
+     },
+     {
+      "from": "choose",
+      "to": "ofolder",
+      "label": "calls"
+     },
+     {
+      "from": "ofolder",
+      "to": "open",
+      "label": "calls"
+     },
+     {
+      "from": "open",
+      "to": "discover",
+      "label": "calls"
+     },
+     {
+      "from": "open",
+      "to": "load",
+      "label": "calls"
+     },
+     {
+      "from": "load",
+      "to": "ppath",
+      "label": "calls"
+     },
+     {
+      "from": "open",
+      "to": "rlist",
+      "label": "calls"
+     },
+     {
+      "from": "rlist",
+      "to": "elist",
+      "label": "calls"
+     },
+     {
+      "from": "init",
+      "to": "sel",
+      "label": "row selected",
+      "status": "unverified",
+      "reason": "The signal `episode_selected` calls this method when the user selects a row."
+     },
+     {
+      "from": "sel",
+      "to": "pload",
+      "label": "calls"
+     },
+     {
+      "from": "sel",
+      "to": "probe",
+      "label": "calls"
+     },
+     {
+      "from": "sel",
+      "to": "setep",
+      "label": "calls"
+     },
+     {
+      "from": "sel",
+      "to": "thumbs",
+      "label": "calls"
+     }
+    ]
+   },
+   {
+    "type": "p",
+    "text": "This workflow runs when the user clicks Scan all or Scan selected. The Cancel button sets an event, and the worker stops at its next check."
+   },
+   {
+    "type": "graph",
+    "id": "wf_scan",
+    "title": "Workflow: scan a season",
+    "trace": true,
+    "entry": "start",
+    "nodes": [
+     {
+      "id": "start",
+      "label": "MainWindow.start_scan",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1007,
+      "symbol": "MainWindow.start_scan",
+      "summary": "Starts the scan. If there is no reference yet, it first looks for candidates in all open episodes.",
+      "inputs": "Episode names, or `None` for all."
+     },
+     {
+      "id": "cands",
+      "label": "reference_candidates",
+      "file": "src/oped/scan.py",
+      "line": 214,
+      "symbol": "reference_candidates",
+      "summary": "Gets all fingerprints and returns the possible references.",
+      "inputs": "A `Project` and a source of fingerprints.",
+      "outputs": "References that the user has not confirmed."
+     },
+     {
+      "id": "disco",
+      "label": "discover_references",
+      "file": "src/oped/matching.py",
+      "line": 372,
+      "symbol": "discover_references",
+      "summary": "Compares each episode with the next one. It keeps audio that repeats in at least half of the episodes."
+     },
+     {
+      "id": "oncand",
+      "label": "MainWindow._on_candidates",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1054,
+      "symbol": "MainWindow._on_candidates",
+      "summary": "Asks the user which candidates are correct. Then it starts the scan."
+     },
+     {
+      "id": "run",
+      "label": "MainWindow._run_scan",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1100,
+      "symbol": "MainWindow._run_scan",
+      "summary": "Copies the project and gives the copy to a worker."
+     },
+     {
+      "id": "sw",
+      "label": "MainWindow._start_worker",
+      "file": "src/oped/gui/main_window.py",
+      "line": 962,
+      "symbol": "MainWindow._start_worker",
+      "summary": "Makes a new cancel event, connects the signals and starts the worker."
+     },
+     {
+      "id": "wrun",
+      "label": "Worker.run",
+      "file": "src/oped/gui/workers.py",
+      "line": 37,
+      "symbol": "Worker.run",
+      "summary": "Runs a function in a background thread. It sends a signal when the function ends or fails."
+     },
+     {
+      "id": "scan",
+      "label": "scan",
+      "file": "src/oped/scan.py",
+      "line": 122,
+      "symbol": "scan",
+      "summary": "Looks for each reference in each episode and writes proposed cuts. It keeps all decisions of the user.",
+      "inputs": "A copy of the `Project`.",
+      "outputs": "The same copy, with new cuts and flags."
+     },
+     {
+      "id": "sf",
+      "label": "SeasonFeatures.__call__",
+      "file": "src/oped/scan.py",
+      "line": 71,
+      "symbol": "SeasonFeatures.__call__",
+      "summary": "Returns the fingerprint of an episode and keeps it in memory.",
+      "inputs": "Episode name.",
+      "outputs": "A `numpy` array."
+     },
+     {
+      "id": "ef",
+      "label": "episode_features",
+      "file": "src/oped/fingerprint.py",
+      "line": 82,
+      "symbol": "episode_features",
+      "summary": "Reads the fingerprint from the cache. If it is not there, it decodes the audio and calculates it."
+     },
+     {
+      "id": "find",
+      "label": "find_reference",
+      "file": "src/oped/matching.py",
+      "line": 121,
+      "symbol": "find_reference",
+      "summary": "Finds the best position of the reference in the episode.",
+      "inputs": "2 fingerprints.",
+      "outputs": "A `Match` or `None`."
+     },
+     {
+      "id": "var",
+      "label": "find_variant",
+      "file": "src/oped/matching.py",
+      "line": 163,
+      "symbol": "find_variant",
+      "summary": "Finds a variant of the reference. The scan calls it only if `find_reference` finds nothing good."
+     },
+     {
+      "id": "grow",
+      "label": "grow",
+      "file": "src/oped/matching.py",
+      "line": 237,
+      "symbol": "grow",
+      "summary": "Makes a match longer while the audio stays almost the same as in the reference episode."
+     },
+     {
+      "id": "fill",
+      "label": "SeasonFeatures.fill_gap",
+      "file": "src/oped/scan.py",
+      "line": 80,
+      "symbol": "SeasonFeatures.fill_gap",
+      "summary": "Moves the ends of a cut over the gap next to it. The work is in `gaps.fill_gap`."
+     },
+     {
+      "id": "done",
+      "label": "MainWindow._on_scanned",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1150,
+      "symbol": "MainWindow._on_scanned",
+      "summary": "Copies the results into the live project and updates the window."
+     }
+    ],
+    "edges": [
+     {
+      "from": "start",
+      "to": "cands",
+      "label": "in a worker"
+     },
+     {
+      "from": "cands",
+      "to": "disco",
+      "label": "calls"
+     },
+     {
+      "from": "start",
+      "to": "run",
+      "label": "if a reference exists"
+     },
+     {
+      "from": "start",
+      "to": "sw",
+      "label": "calls"
+     },
+     {
+      "from": "oncand",
+      "to": "run",
+      "label": "calls"
+     },
+     {
+      "from": "run",
+      "to": "sw",
+      "label": "calls"
+     },
+     {
+      "from": "sw",
+      "to": "wrun",
+      "label": "starts",
+      "status": "unverified",
+      "reason": "The Qt thread pool calls `run` in a background thread."
+     },
+     {
+      "from": "wrun",
+      "to": "oncand",
+      "label": "signal",
+      "status": "unverified",
+      "reason": "The signal `finished` calls this method after the candidate search."
+     },
+     {
+      "from": "run",
+      "to": "scan",
+      "label": "in a worker"
+     },
+     {
+      "from": "scan",
+      "to": "sf",
+      "label": "feats",
+      "status": "unverified",
+      "reason": "The scan gets this object as the parameter `feats`."
+     },
+     {
+      "from": "sf",
+      "to": "ef",
+      "label": "calls"
+     },
+     {
+      "from": "scan",
+      "to": "find",
+      "label": "calls"
+     },
+     {
+      "from": "scan",
+      "to": "var",
+      "label": "calls"
+     },
+     {
+      "from": "scan",
+      "to": "grow",
+      "label": "calls"
+     },
+     {
+      "from": "scan",
+      "to": "fill",
+      "label": "fill",
+      "status": "unverified",
+      "reason": "The scan gets this method as the parameter `fill`."
+     },
+     {
+      "from": "wrun",
+      "to": "done",
+      "label": "signal",
+      "status": "unverified",
+      "reason": "The signal `finished` calls this method after the scan."
+     }
+    ]
+   },
+   {
+    "type": "p",
+    "text": "This workflow runs when the user moves the end of a cut with the arrow keys. A mouse drag on the time bar uses the same methods `_remember` and `_edited`."
+   },
+   {
+    "type": "graph",
+    "id": "wf_edit",
+    "title": "Workflow: change a cut and save it",
+    "trace": true,
+    "entry": "key",
+    "nodes": [
+     {
+      "id": "key",
+      "label": "MainWindow.trigger_shortcut",
+      "file": "src/oped/gui/main_window.py",
+      "line": 882,
+      "symbol": "MainWindow.trigger_shortcut",
+      "summary": "Runs the action of a key. It ignores most keys if the window is busy or a text field is active.",
+      "inputs": "Key name."
+     },
+     {
+      "id": "nudge",
+      "label": "CutPanel.nudge",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 446,
+      "symbol": "CutPanel.nudge",
+      "summary": "Moves the active end of the selected cut.",
+      "inputs": "Seconds, positive or negative."
+     },
+     {
+      "id": "apply",
+      "label": "CutPanel._apply_edge",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 363,
+      "symbol": "CutPanel._apply_edge",
+      "summary": "Sets the new time and keeps it inside the episode.",
+      "inputs": "Time in seconds.",
+      "outputs": "`True` if there is a selected cut."
+     },
+     {
+      "id": "rem",
+      "label": "CutPanel._remember",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 329,
+      "symbol": "CutPanel._remember",
+      "summary": "Keeps the old times in `Cut.revert`, so that Reset can restore them."
+     },
+     {
+      "id": "edited",
+      "label": "CutPanel._edited",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 319,
+      "symbol": "CutPanel._edited",
+      "summary": "Marks the cut as edited. A new scan does not replace an edited cut."
+     },
+     {
+      "id": "sync",
+      "label": "CutPanel._sync_reference",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 358,
+      "symbol": "CutPanel._sync_reference",
+      "summary": "Moves the reference if the cut is the own cut of that reference."
+     },
+     {
+      "id": "mut",
+      "label": "CutPanel._mutated",
+      "file": "src/oped/gui/cut_panel.py",
+      "line": 290,
+      "symbol": "CutPanel._mutated",
+      "summary": "Draws the rows again and sends the signal `changed`."
+     },
+     {
+      "id": "onch",
+      "label": "MainWindow._on_cuts_changed",
+      "file": "src/oped/gui/main_window.py",
+      "line": 838,
+      "symbol": "MainWindow._on_cuts_changed",
+      "summary": "Starts the save timer and updates the lists."
+     },
+     {
+      "id": "dirty",
+      "label": "MainWindow.mark_dirty",
+      "file": "src/oped/gui/main_window.py",
+      "line": 758,
+      "symbol": "MainWindow.mark_dirty",
+      "summary": "Starts the timer for the automatic save."
+     },
+     {
+      "id": "auto",
+      "label": "MainWindow._autosave",
+      "file": "src/oped/gui/main_window.py",
+      "line": 761,
+      "symbol": "MainWindow._autosave",
+      "summary": "Saves the project and shows a banner if the save fails."
+     },
+     {
+      "id": "save",
+      "label": "save_project",
+      "file": "src/oped/project.py",
+      "line": 163,
+      "symbol": "save_project",
+      "summary": "Writes `oped-project.json` to the season folder. If this fails, it writes to the user data folder.",
+      "inputs": "A `Project`.",
+      "outputs": "The path of the saved file."
+     },
+     {
+      "id": "atomic",
+      "label": "_write_atomic",
+      "file": "src/oped/project.py",
+      "line": 149,
+      "symbol": "_write_atomic",
+      "summary": "Writes a `.tmp` file and then renames it. A failed save does not damage the old file."
+     }
+    ],
+    "edges": [
+     {
+      "from": "key",
+      "to": "nudge",
+      "label": "Left or Right key",
+      "status": "unverified",
+      "reason": "The method finds the action in the table `_shortcuts`."
+     },
+     {
+      "from": "nudge",
+      "to": "apply",
+      "label": "calls"
+     },
+     {
+      "from": "apply",
+      "to": "rem",
+      "label": "calls"
+     },
+     {
+      "from": "apply",
+      "to": "edited",
+      "label": "calls"
+     },
+     {
+      "from": "edited",
+      "to": "sync",
+      "label": "calls"
+     },
+     {
+      "from": "nudge",
+      "to": "mut",
+      "label": "calls"
+     },
+     {
+      "from": "mut",
+      "to": "onch",
+      "label": "signal",
+      "status": "unverified",
+      "reason": "The signal `changed` calls this method."
+     },
+     {
+      "from": "onch",
+      "to": "dirty",
+      "label": "calls"
+     },
+     {
+      "from": "dirty",
+      "to": "auto",
+      "label": "timer",
+      "status": "unverified",
+      "reason": "The timer `_save_timer` calls this method after a short time."
+     },
+     {
+      "from": "auto",
+      "to": "save",
+      "label": "calls"
+     },
+     {
+      "from": "save",
+      "to": "atomic",
+      "label": "calls"
+     }
+    ]
+   },
+   {
+    "type": "p",
+    "text": "This workflow runs when the user clicks Export. The export uses only cuts with the status `approved`."
+   },
+   {
+    "type": "graph",
+    "id": "wf_export",
+    "title": "Workflow: export trimmed copies",
+    "trace": true,
+    "entry": "start",
+    "nodes": [
+     {
+      "id": "start",
+      "label": "MainWindow.start_export",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1206,
+      "symbol": "MainWindow.start_export",
+      "summary": "Asks which episodes and clips to export. Then it starts a worker with a copy of the project."
+     },
+     {
+      "id": "season",
+      "label": "export_season",
+      "file": "src/oped/export.py",
+      "line": 373,
+      "symbol": "export_season",
+      "summary": "Exports the files one after the other. It adds each result to a list, so that a cancel keeps the finished files.",
+      "inputs": "Project copy, season, file names, clips.",
+      "outputs": "A list of `EpisodeResult`."
+     },
+     {
+      "id": "episode",
+      "label": "export_episode",
+      "file": "src/oped/export.py",
+      "line": 187,
+      "symbol": "export_episode",
+      "summary": "Copies an episode that has no approved cut. It trims all other episodes."
+     },
+     {
+      "id": "trim",
+      "label": "_trim",
+      "file": "src/oped/export.py",
+      "line": 226,
+      "symbol": "_trim",
+      "summary": "Does all steps for one output file in a private work folder. It renames the file only when it is complete.",
+      "inputs": "Source file, cuts, output path.",
+      "outputs": "An `EpisodeResult`."
+     },
+     {
+      "id": "keep",
+      "label": "_final_keep",
+      "file": "src/oped/export.py",
+      "line": 152,
+      "symbol": "_final_keep",
+      "summary": "Calculates the keep intervals on exact frame times."
+     },
+     {
+      "id": "cutv",
+      "label": "cut_video",
+      "file": "src/oped/cutter.py",
+      "line": 482,
+      "symbol": "cut_video",
+      "summary": "Writes the video in the mode `smart`, `reencode` or `keyframe`.",
+      "inputs": "Keep intervals and mode.",
+      "outputs": "A video file."
+     },
+     {
+      "id": "smart",
+      "label": "_smart",
+      "file": "src/oped/cutter.py",
+      "line": 255,
+      "symbol": "_smart",
+      "summary": "Makes the pieces of a smart cut and joins them."
+     },
+     {
+      "id": "enc",
+      "label": "_encode_piece",
+      "file": "src/oped/cutter.py",
+      "line": 142,
+      "symbol": "_encode_piece",
+      "summary": "Encodes the frames between a cut and the nearest keyframe."
+     },
+     {
+      "id": "copy",
+      "label": "_copy_piece",
+      "file": "src/oped/cutter.py",
+      "line": 160,
+      "symbol": "_copy_piece",
+      "summary": "Copies an exact number of packets from a keyframe. It must count, because an end time also applies to the audio."
+     },
+     {
+      "id": "valid",
+      "label": "_validate",
+      "file": "src/oped/cutter.py",
+      "line": 361,
+      "symbol": "_validate",
+      "summary": "Checks the length and the number of frames. It decodes the encoded pieces and 10 s around each join."
+     },
+     {
+      "id": "cuta",
+      "label": "cut_audio",
+      "file": "src/oped/cutter.py",
+      "line": 527,
+      "symbol": "cut_audio",
+      "summary": "Copies all audio streams for the same keep intervals."
+     },
+     {
+      "id": "subs",
+      "label": "retime_embedded_subs",
+      "file": "src/oped/subs.py",
+      "line": 64,
+      "symbol": "retime_embedded_subs",
+      "summary": "Moves the subtitles inside the video file to their new times."
+     },
+     {
+      "id": "mux",
+      "label": "_mux",
+      "file": "src/oped/export.py",
+      "line": 304,
+      "symbol": "_mux",
+      "summary": "Joins video, audio, subtitles, fonts, chapters and metadata into one file."
+     },
+     {
+      "id": "onexp",
+      "label": "MainWindow._on_exported",
+      "file": "src/oped/gui/main_window.py",
+      "line": 1249,
+      "symbol": "MainWindow._on_exported",
+      "summary": "Gets the results. It asks the user what to do if a smart cut failed."
+     },
+     {
+      "id": "ask",
+      "label": "ask_fallback",
+      "file": "src/oped/gui/main_window.py",
+      "line": 275,
+      "symbol": "ask_fallback",
+      "summary": "Shows the choices: encode all, cut at keyframes, or skip.",
+      "inputs": "File name and error text.",
+      "outputs": "`reencode`, `keyframe` or `skip`."
+     }
+    ],
+    "edges": [
+     {
+      "from": "start",
+      "to": "season",
+      "label": "in a worker"
+     },
+     {
+      "from": "season",
+      "to": "episode",
+      "label": "calls"
+     },
+     {
+      "from": "episode",
+      "to": "trim",
+      "label": "calls"
+     },
+     {
+      "from": "trim",
+      "to": "keep",
+      "label": "calls"
+     },
+     {
+      "from": "trim",
+      "to": "cutv",
+      "label": "calls"
+     },
+     {
+      "from": "cutv",
+      "to": "smart",
+      "label": "calls"
+     },
+     {
+      "from": "smart",
+      "to": "enc",
+      "label": "calls"
+     },
+     {
+      "from": "smart",
+      "to": "copy",
+      "label": "calls"
+     },
+     {
+      "from": "cutv",
+      "to": "valid",
+      "label": "calls"
+     },
+     {
+      "from": "trim",
+      "to": "cuta",
+      "label": "calls"
+     },
+     {
+      "from": "trim",
+      "to": "subs",
+      "label": "calls"
+     },
+     {
+      "from": "trim",
+      "to": "mux",
+      "label": "calls"
+     },
+     {
+      "from": "start",
+      "to": "onexp",
+      "label": "signal",
+      "status": "unverified",
+      "reason": "The signal `finished` calls this method when the worker ends."
+     },
+     {
+      "from": "onexp",
+      "to": "ask",
+      "label": "calls"
+     }
+    ]
+   }
+  ],
+  "modules": [
+   {
+    "type": "module",
+    "name": "discovery",
+    "path": "src/oped/discovery.py",
+    "purpose": "Finds the episodes, sidecars and font folders of a season.",
+    "public": [
+     {
+      "symbol": "discover",
+      "summary": "Reads a folder and returns a `Season`."
+     },
+     {
+      "symbol": "Season",
+      "summary": "Holds the episodes, font folders and warnings."
+     },
+     {
+      "symbol": "EpisodeFiles",
+      "summary": "Holds one video and its sidecars."
+     },
+     {
+      "symbol": "natural_key",
+      "summary": "Sorts `E2` before `E10`."
+     }
+    ],
+    "change_here": "you change which files belong to an episode.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "project",
+    "path": "src/oped/project.py",
+    "purpose": "Holds the references, cuts and decisions, and saves them as JSON.",
+    "public": [
+     {
+      "symbol": "Project",
+      "summary": "Holds the references and the state of each episode."
+     },
+     {
+      "symbol": "Cut",
+      "summary": "Holds the times, status and confidence of one cut."
+     },
+     {
+      "symbol": "Reference",
+      "summary": "Holds an OP or ED that the scan looks for."
+     },
+     {
+      "symbol": "load_project",
+      "summary": "Reads the saved project."
+     },
+     {
+      "symbol": "save_project",
+      "summary": "Saves the project safely."
+     },
+     {
+      "symbol": "confidence_level",
+      "summary": "Changes a confidence to `high`, `weak`, `none` or `manual`."
+     }
+    ],
+    "change_here": "you add a field to the saved project or change the confidence limits.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "media",
+    "path": "src/oped/media.py",
+    "purpose": "Runs `ffmpeg` and `ffprobe`. No other module starts a program.",
+    "public": [
+     {
+      "symbol": "run",
+      "summary": "Runs a command. It can stop the command through `progress` or `check`."
+     },
+     {
+      "symbol": "probe",
+      "summary": "Returns the streams, chapters and duration of a file."
+     },
+     {
+      "symbol": "find_tools",
+      "summary": "Finds the 2 programs or raises `ToolsMissing`."
+     },
+     {
+      "symbol": "FfmpegError",
+      "summary": "Holds the error text of a failed command."
+     },
+     {
+      "symbol": "MediaInfo",
+      "summary": "Describes one media file."
+     }
+    ],
+    "change_here": "you change how the program starts or stops `ffmpeg`.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "fingerprint",
+    "path": "src/oped/fingerprint.py",
+    "purpose": "Changes the audio of an episode to a fingerprint and keeps it in a cache.",
+    "public": [
+     {
+      "symbol": "episode_features",
+      "summary": "Returns the fingerprint from the cache or calculates it."
+     },
+     {
+      "symbol": "decode_audio",
+      "summary": "Decodes the main audio stream to one channel."
+     },
+     {
+      "symbol": "features_from_pcm",
+      "summary": "Calculates the fingerprint from audio samples."
+     }
+    ],
+    "change_here": "you change the fingerprint. Then also change the version in `_cache_key`.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "matching",
+    "path": "src/oped/matching.py",
+    "purpose": "Compares fingerprints and finds a reference in an episode.",
+    "public": [
+     {
+      "symbol": "find_reference",
+      "summary": "Finds the best position of a reference."
+     },
+     {
+      "symbol": "find_variant",
+      "summary": "Finds a variant of a reference."
+     },
+     {
+      "symbol": "grow",
+      "summary": "Makes a match longer at both ends."
+     },
+     {
+      "symbol": "discover_references",
+      "summary": "Finds repeated audio without a reference."
+     },
+     {
+      "symbol": "Match",
+      "summary": "Holds the times and the confidence of a match."
+     }
+    ],
+    "change_here": "you change how the program finds the OP or ED.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gaps",
+    "path": "src/oped/gaps.py",
+    "purpose": "Moves the ends of a cut over the gap next to it.",
+    "public": [
+     {
+      "symbol": "fill_gap",
+      "summary": "Returns the new start and end of a cut."
+     },
+     {
+      "symbol": "quiet_reach",
+      "summary": "Measures how far the silence goes."
+     }
+    ],
+    "change_here": "you change where a cut ends in a black picture or in silence.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "scan",
+    "path": "src/oped/scan.py",
+    "purpose": "Changes references into proposed cuts for each episode.",
+    "public": [
+     {
+      "symbol": "scan",
+      "summary": "Scans the episodes and keeps the decisions of the user."
+     },
+     {
+      "symbol": "SeasonFeatures",
+      "summary": "Gives fingerprints and durations by episode name."
+     },
+     {
+      "symbol": "reference_candidates",
+      "summary": "Finds possible references for the user to confirm."
+     },
+     {
+      "symbol": "make_feature_source",
+      "summary": "Makes a `SeasonFeatures` object."
+     }
+    ],
+    "change_here": "you change which cuts a scan proposes, keeps or flags.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "timeline",
+    "path": "src/oped/timeline.py",
+    "purpose": "Does the arithmetic with cuts and times for video, audio, subtitles and chapters.",
+    "public": [
+     {
+      "symbol": "TimeMap",
+      "summary": "Changes source times to output times."
+     },
+     {
+      "symbol": "merge_cuts",
+      "summary": "Joins cuts that overlap."
+     },
+     {
+      "symbol": "keep_intervals",
+      "summary": "Returns the parts that stay."
+     },
+     {
+      "symbol": "complement",
+      "summary": "Returns the spans between the cuts."
+     }
+    ],
+    "change_here": "you change how times move after a cut.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "cutter",
+    "path": "src/oped/cutter.py",
+    "purpose": "Cuts video and audio with `ffmpeg`.",
+    "public": [
+     {
+      "symbol": "cut_video",
+      "summary": "Writes the video for the keep intervals."
+     },
+     {
+      "symbol": "cut_audio",
+      "summary": "Writes all audio streams for the keep intervals."
+     },
+     {
+      "symbol": "snap_to_frames",
+      "summary": "Moves times to exact frames."
+     },
+     {
+      "symbol": "keyframe_intervals",
+      "summary": "Moves times to the nearest keyframes."
+     },
+     {
+      "symbol": "SmartCutError",
+      "summary": "Says that a smart cut is not possible."
+     }
+    ],
+    "change_here": "you add a video codec or change the smart cut.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "subs",
+    "path": "src/oped/subs.py",
+    "purpose": "Moves subtitles and chapters to their new times.",
+    "public": [
+     {
+      "symbol": "retime_embedded_subs",
+      "summary": "Changes the subtitles inside a video file."
+     },
+     {
+      "symbol": "retime_sidecar",
+      "summary": "Changes one sidecar."
+     },
+     {
+      "symbol": "write_ffmetadata",
+      "summary": "Writes the new chapters for `ffmpeg`."
+     }
+    ],
+    "change_here": "you change what happens to subtitles at a cut.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "export",
+    "path": "src/oped/export.py",
+    "purpose": "Writes the output files of a season.",
+    "public": [
+     {
+      "symbol": "export_season",
+      "summary": "Exports a list of episodes and clips."
+     },
+     {
+      "symbol": "export_episode",
+      "summary": "Exports one episode and its sidecars."
+     },
+     {
+      "symbol": "export_clip",
+      "summary": "Exports one OP or ED as a video."
+     },
+     {
+      "symbol": "output_folder",
+      "summary": "Returns the path of the folder `<Season> (trimmed)`."
+     },
+     {
+      "symbol": "work_estimate",
+      "summary": "Estimates how long each file takes."
+     }
+    ],
+    "change_here": "you change the output files or their names.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "progress",
+    "path": "src/oped/progress.py",
+    "purpose": "Calculates the total progress and the time left.",
+    "public": [
+     {
+      "symbol": "Progress",
+      "summary": "Holds the progress of a job with several files."
+     },
+     {
+      "symbol": "time_left_text",
+      "summary": "Changes seconds to a text for the user."
+     }
+    ],
+    "change_here": "you change the time estimate.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "thumbs",
+    "path": "src/oped/thumbs.py",
+    "purpose": "Makes still frames of an episode for the time bar.",
+    "public": [
+     {
+      "symbol": "thumbnail",
+      "summary": "Returns one frame as a PNG image."
+     },
+     {
+      "symbol": "thumb_times",
+      "summary": "Returns the times of the frames."
+     },
+     {
+      "symbol": "load_order",
+      "summary": "Returns the order in which the frames load."
+     }
+    ],
+    "change_here": "you change the size or the number of frames.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.app",
+    "path": "src/oped/gui/app.py",
+    "purpose": "Starts the program.",
+    "public": [
+     {
+      "symbol": "main",
+      "summary": "Shows the window and runs Qt."
+     }
+    ],
+    "change_here": "you change what happens at the start or at the end.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.main_window",
+    "path": "src/oped/gui/main_window.py",
+    "purpose": "Connects all parts: folder, project, automatic save, scan, export and dialogs.",
+    "public": [
+     {
+      "symbol": "MainWindow.start_scan",
+      "summary": "Starts a scan."
+     },
+     {
+      "symbol": "MainWindow.start_export",
+      "summary": "Starts an export."
+     },
+     {
+      "symbol": "MainWindow.cancel_work",
+      "summary": "Stops the active scan or export."
+     },
+     {
+      "symbol": "MainWindow.mark_dirty",
+      "summary": "Starts the timer for the automatic save."
+     },
+     {
+      "symbol": "ask_fallback",
+      "summary": "Asks what to do after a failed smart cut."
+     },
+     {
+      "symbol": "summarize",
+      "summary": "Makes the text of the export summary."
+     }
+    ],
+    "change_here": "you add an action, a dialog or a step to a workflow.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.cut_panel",
+    "path": "src/oped/gui/cut_panel.py",
+    "purpose": "Shows the cuts of one episode and changes them.",
+    "public": [
+     {
+      "symbol": "CutPanel.set_episode",
+      "summary": "Shows an episode."
+     },
+     {
+      "symbol": "CutPanel.nudge",
+      "summary": "Moves an end of the cut."
+     },
+     {
+      "symbol": "CutPanel.approve",
+      "summary": "Approves the selected cut."
+     },
+     {
+      "symbol": "CutPanel.add_cut",
+      "summary": "Adds a cut by hand."
+     },
+     {
+      "symbol": "CutPanel.mark_reference",
+      "summary": "Makes a reference from a cut."
+     }
+    ],
+    "change_here": "you change how the user edits a cut.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.timeline_bar",
+    "path": "src/oped/gui/timeline_bar.py",
+    "purpose": "Draws the time bar and reports mouse drags. It does not change cuts.",
+    "public": [
+     {
+      "symbol": "Timeline.set_data",
+      "summary": "Sets the cuts to draw."
+     },
+     {
+      "symbol": "Timeline.view",
+      "summary": "Returns the visible part of the episode."
+     },
+     {
+      "symbol": "Timeline.set_view",
+      "summary": "Shows a part of the episode."
+     },
+     {
+      "symbol": "Timeline.set_marker",
+      "summary": "Moves the playback line."
+     }
+    ],
+    "change_here": "you change the look of the time bar or the zoom.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.player",
+    "path": "src/oped/gui/player.py",
+    "purpose": "Plays the episode. If Qt cannot play a file, `ffmpeg` makes a short preview video.",
+    "public": [
+     {
+      "symbol": "Player.load",
+      "summary": "Opens a video."
+     },
+     {
+      "symbol": "Player.play_spans",
+      "summary": "Plays a list of time spans."
+     },
+     {
+      "symbol": "Player.seek",
+      "summary": "Moves to a time."
+     },
+     {
+      "symbol": "Player.stop",
+      "summary": "Stops playback."
+     }
+    ],
+    "change_here": "you change playback or the preview.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.thumb_loader",
+    "path": "src/oped/gui/thumb_loader.py",
+    "purpose": "Loads the still frames in a worker and keeps them in memory.",
+    "public": [
+     {
+      "symbol": "ThumbLoader.load",
+      "summary": "Loads the frames of an episode."
+     },
+     {
+      "symbol": "ThumbLoader.load_more",
+      "summary": "Loads exact frames for a zoomed time bar."
+     },
+     {
+      "symbol": "ThumbLoader.cancel",
+      "summary": "Stops the loading."
+     }
+    ],
+    "change_here": "you change when or how frames load.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.episode_list",
+    "path": "src/oped/gui/episode_list.py",
+    "purpose": "Shows the episode names and the status comments.",
+    "public": [
+     {
+      "symbol": "EpisodeList",
+      "summary": "Lists the open episodes."
+     },
+     {
+      "symbol": "StatusList",
+      "summary": "Lists the comments for each episode."
+     },
+     {
+      "symbol": "status_lines",
+      "summary": "Makes the comments of one episode."
+     }
+    ],
+    "change_here": "you change a status comment.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.workers",
+    "path": "src/oped/gui/workers.py",
+    "purpose": "Runs a function in a background thread and reports through signals.",
+    "public": [
+     {
+      "symbol": "Worker",
+      "summary": "Runs the function and sends the result."
+     },
+     {
+      "symbol": "Cancelled",
+      "summary": "Stops a worker. It is not an `Exception`."
+     },
+     {
+      "symbol": "WorkerSignals",
+      "summary": "Holds the signals of a worker."
+     }
+    ],
+    "change_here": "you change how background jobs report or stop.",
+    "other": false
+   },
+   {
+    "type": "module",
+    "name": "gui.section",
+    "path": "src/oped/gui/section.py",
+    "purpose": "Draws a title above a part of the window.",
+    "public": [
+     {
+      "symbol": "Section",
+      "summary": "Holds one part of the window and its title."
+     }
+    ],
+    "change_here": "you change the title style.",
+    "other": false
+   }
+  ],
+  "conventions": [
+   {
+    "type": "list",
+    "items": [
+     "Core and window: the core in `oped` never imports `oped.gui`. You can use and test the core without a window.",
+     "Commands: only `media.run` starts programs. It takes a list of arguments and never uses a shell.",
+     "Errors: `FfmpegError` holds the error text of `ffmpeg`. The export changes errors into an `EpisodeResult` with a message.",
+     "Scan errors: `scan` changes each `Exception` into the flag `Scan failed: ...` and continues with the next episode.",
+     "Cancel: `Cancelled` is a `BaseException`, so that `scan` does not change it into a flag.",
+     "Long commands: a scan or export must start `ffmpeg` with `progress` or `check`. If it does not, Cancel must wait for the command.",
+     "Threads: only the main thread changes widgets and the live project. A worker gets a copy.",
+     "Cut times: call `CutPanel._remember` before you change the times of a cut. Call `CutPanel._edited` after the change.",
+     "Output times: build the `TimeMap` from the final keep intervals (`export._final_keep`). If you use the raw cuts, subtitles do not match the video.",
+     "Smart cut errors: the program always asks the user before it uses a different mode.",
+     "Private names: a name that starts with `_` belongs to its module or class.",
+     "Circular imports: there are none.",
+     "Settings: read and write settings only through `main_window._settings`. This function always uses an INI file."
+    ]
+   },
+   {
+    "type": "table",
+    "headers": [
+     "Data",
+     "Place"
+    ],
+    "rows": [
+     [
+      "Project",
+      "`<season folder>/oped-project.json`, or `<user data dir>/projects/` if a save to the folder fails"
+     ],
+     [
+      "Damaged project files",
+      "`<user data dir>/backups/`"
+     ],
+     [
+      "Fingerprint cache",
+      "`<user cache dir>/fingerprints/`"
+     ],
+     [
+      "Paths of `ffmpeg` and `ffprobe`",
+      "The INI file `oped/oped.ini` in the settings folder of the user"
+     ],
+     [
+      "Trimmed episodes",
+      "`<season folder> (trimmed)/`"
+     ],
+     [
+      "Clips",
+      "`<season folder> (trimmed)/OP and ED/`"
+     ]
+    ]
+   },
+   {
+    "type": "p",
+    "text": "Note: the export writes to a file with the extension `.part` first. It renames the file when it is complete."
+   }
+  ],
+  "drift": [
+   {
+    "type": "table",
+    "headers": [
+     "Document",
+     "Document says",
+     "Code does"
+    ],
+    "rows": [
+     [
+      "`2026-11-12-oped-design.md` and the plan",
+      "The project uses Python 3.11 or newer.",
+      "`pyproject.toml` accepts Python 3.10 or newer."
+     ],
+     [
+      "The plan, project file",
+      "`project_path` makes a test file to see if it can write to the folder.",
+      "`save_project` tries the real save. `project_path` only finds the saved file."
+     ],
+     [
+      "The plan, audio cut",
+      "`ffmpeg` cuts the audio with `inpoint` and `outpoint` on the source.",
+      "`cut_audio` first copies each keep interval to its own file. Then it joins the files."
+     ],
+     [
+      "The plan, keyframe mode",
+      "`ffmpeg` cuts with `inpoint` and `outpoint` on the source.",
+      "`_keyframe` copies an exact number of packets for each part. `2026-12-21-faster-export-design.md` gives the reason."
+     ],
+     [
+      "`2026-11-12-oped-design.md`, scan",
+      "The scan makes a match shorter where the audio is different.",
+      "The scan also makes a match longer (`grow`), finds a variant and moves the ends over a gap."
+     ],
+     [
+      "`2026-11-12-oped-design.md`, chapters",
+      "The program drops a chapter inside a cut or moves it to the cut.",
+      "`write_ffmetadata` always drops it."
+     ],
+     [
+      "`2026-11-12-oped-design.md`, export",
+      "The export writes only episodes.",
+      "The export can also write each OP and ED as a clip."
+     ]
+    ]
+   },
+   {
+    "type": "p",
+    "text": "The design files keep the history of the decisions. The code shows how the program works now."
+   }
+  ]
+ }
+}
