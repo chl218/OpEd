@@ -174,3 +174,15 @@ def save_project(project: Project) -> Path:
         path.parent.mkdir(parents=True, exist_ok=True)
         _write_atomic(path, text)
         return path
+
+
+def delete_project(folder: Path) -> None:
+    """Delete both saved copies (season folder and data dir); a missing copy is fine.
+
+    Both, because ``load_project`` would read whichever one is left. Raises ``OSError`` if
+    a copy cannot be deleted, or if ``folder`` cannot be reached: on an unplugged drive the
+    saved file looks missing but comes back with the drive.
+    """
+    Path(folder).stat()
+    local_path(folder).unlink(missing_ok=True)  # the likelier failure, so it goes first
+    fallback_path(folder).unlink(missing_ok=True)
