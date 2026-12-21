@@ -143,7 +143,7 @@ class Player(QWidget):
         if not self._playing:
             return False
         if self._in_preview:
-            self._last_pos = self._mp.position() / 1000.0 + self._preview_offset
+            self._last_pos = self.position()
             self._mp.stop()
             self._restore_source()
         else:
@@ -173,10 +173,11 @@ class Player(QWidget):
             pass
 
     def position(self) -> float:
+        if self._in_preview:
+            return self._mp.position() / 1000.0 + self._preview_offset
         if self._mp is None or self._source_failed:
-            return self._last_pos  # the player may sit on a clip; _last_pos is source time
-        p = self._mp.position() / 1000.0
-        return p + self._preview_offset if self._in_preview else p
+            return self._last_pos  # the player may sit on a finished clip
+        return self._mp.position() / 1000.0
 
     def seek(self, t: float) -> None:
         self._last_pos = float(t)
@@ -298,7 +299,8 @@ class Player(QWidget):
             self.error_occurred.emit("Playback failed and ffmpeg is unavailable for preview clips.")
             return
         self._cleanup_tmp()
-        self._last_pos = spans[-1][1]  # where the playhead sits once previews finish
+        start, end = spans[-1]
+        self._last_pos = min(end, start + PREVIEW_SECONDS)  # the playhead once previews finish
         self._tmp = Path(tempfile.mkdtemp(prefix="oped-preview-"))
         clips: list[tuple[float, Path]] = []
         try:

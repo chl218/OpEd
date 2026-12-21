@@ -521,6 +521,19 @@ def test_player_stop_during_preview_clip(qtbot, monkeypatch):
     assert len(mp.sources) == n
 
 
+def test_player_position_during_and_after_a_capped_preview_clip(qtbot, monkeypatch):
+    """I/O set a cut's edge from position(): it must be the moment shown, not the cut's end."""
+    monkeypatch.setattr(player_mod, "run", fake_run([]))
+    pl, mp = make_player(qtbot)
+    pl.tools = Tools("ffmpeg", "ffprobe")
+    pl._source_failed = True
+    pl.play_spans([(3.0, 28.0)])  # the clip holds only the first 10 s
+    mp.pos = 2000
+    assert pl.position() == 5.0
+    mp.mediaStatusChanged.emit(S.EndOfMedia)
+    assert not pl.is_playing() and pl.position() == 13.0
+
+
 @pytest.mark.parametrize("end", ["last_span", "end_of_media", "load", "error"])
 def test_player_reports_not_playing_when_playback_ends(qtbot, end):
     pl, mp = make_player(qtbot)  # tools is None: an error has no fallback
