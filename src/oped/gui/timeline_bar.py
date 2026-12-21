@@ -3,11 +3,12 @@ from __future__ import annotations
 
 import math
 
-from PySide6.QtCore import QPointF, QRectF, Qt, Signal
+from PySide6.QtCore import QPointF, QRectF, Qt, QTimer, Signal
 from PySide6.QtGui import QColor, QImage, QPainter, QPainterPath, QPen, QPixmap
 from PySide6.QtWidgets import QWidget
 
 from ..project import Cut
+from ..thumbs import BASE_FRAMES, frame_time
 
 BAR_HEIGHT, RULER_HEIGHT = 56, 28
 RADIUS = 8
@@ -19,7 +20,12 @@ TICK_MIN_PX = 60
 TICK_STEPS = (1, 2, 5, 10, 15, 30, 60, 120, 300, 600, 900, 1800, 3600)
 TRACK_COLOR = QColor("#2b2f38")
 MARKER_COLOR = QColor("lime")
-MIN_FRAMES = 24  # frames expected per episode: how far one may be from its place
+MIN_SPAN = 2.0  # s; the closest zoom
+ZOOM_STEP = 1.25  # per notch of the mouse wheel
+SCROLL_STEP = 0.1  # of what is shown, per notch
+FOLLOW_MARGIN = 0.1  # where the marker lands when the view follows playback
+FRAMES_DELAY_MS = 250  # wait until the zooming stops before loading frames
+MAX_FRAMES = 200  # extra ones kept for zoomed-in views, about 90 KB each
 STATUS_COLORS = {
     "proposed": QColor("#f5b83d"),
     "approved": QColor("#34c77b"),
@@ -27,15 +33,20 @@ STATUS_COLORS = {
 }
 
 
-def tick_times(duration: float, width: float) -> list[float]:
-    """Times to mark on a bar ``width`` px wide: round steps at least TICK_MIN_PX apart."""
-    if duration <= 0 or width <= 0:
-        return []
-    need = duration * TICK_MIN_PX / width
+def tick_step(span: float, width: float) -> float:
+    """Seconds between marks: a round step, at least TICK_MIN_PX apart."""
+    need = span * TICK_MIN_PX / width
     step = next((s for s in TICK_STEPS if s >= need), None)
-    if step is None:
-        step = math.ceil(need / 3600) * 3600
-    return [float(i * step) for i in range(int(duration // step) + 1)]
+    return step if step is not None else math.ceil(need / 3600) * 3600
+
+
+def tick_times(span: float, width: float, start: float = 0.0) -> list[float]:
+    """Times to mark on a bar ``width`` px wide that shows ``span`` seconds from ``start``."""
+    if span <= 0 or width <= 0:
+        return []
+    step = tick_step(span, width)
+    return [float(i * step)
+            for i in range(math.ceil(start / step), int((start + span) // step) + 1)]
 
 
 def tick_label(t: float) -> str:
@@ -50,13 +61,17 @@ class Timeline(QWidget):
     It only reports what the mouse does; the panel changes the cuts. Clicking a cut selects
     it. Clicking anywhere, or dragging on free space or on the time marks, moves the marker.
     Dragging the selected cut reports ``part`` ("start", "end" or "move") and the
-    distance in seconds since the press."""
+    distance in seconds since the press.
+
+    It shows the whole episode or, zoomed in, a part of it (``view``)."""
 
     cut_clicked = Signal(int)
     dragged = Signal(str, float)
     drag_finished = Signal()
     marker_moved = Signal(float)
     marker_released = Signal()
+    view_changed = Signal()
+    frames_wanted = Signal(list)  # times of the frames a zoomed-in view lacks
 
     def __init__(self):
         super().__init__()
@@ -64,8 +79,14 @@ class Timeline(QWidget):
         self.setMouseTracking(True)  # for the cursor shapes
         self.setFocusPolicy(Qt.ClickFocus)  # a press first commits a time being typed
         self.setToolTip("Click to place the marker. Drag the selected cut to move it, "
-                        "or one of its ends to adjust it.")
+                        "or one of its ends to adjust it.\n"
+                        "Ctrl + mouse wheel zooms; the wheel alone then moves along.")
         self.duration = 0.0
+        self._start = self._end = 0.0  # the part shown
+        self._frames_timer = QTimer(self)
+        self._frames_timer.setSingleShot(True)
+        self._frames_timer.setInterval(FRAMES_DELAY_MS)
+        self._frames_timer.timeout.connect(self._ask_frames)
         self.cuts: list[Cut] = []
         self.labels: list[str] = []
         self._frames: dict[float, QImage] = {}
@@ -80,20 +101,81 @@ class Timeline(QWidget):
 
     def set_data(self, duration: float, cuts: list[Cut], selected: int,
                  labels: list[str] | None = None) -> None:
+        new_selection = selected != self.selected
+        same = duration == self.duration
         self.duration, self.cuts, self.selected = duration, cuts, selected
         self.labels = labels or []
+        if not same:
+            self.show_all()
+        elif new_selection and self._part is None and 0 <= selected < len(cuts):
+            c = cuts[selected]
+            if c.end <= self._start or c.start >= self._end:  # out of view: bring it in
+                half = (self._end - self._start) / 2
+                self.set_view((c.start + c.end) / 2 - half, (c.start + c.end) / 2 + half)
         self.update()
 
     def set_marker(self, t: float | None) -> None:
-        self.marker = t
+        """Move the marker. If it runs out of a zoomed-in view, the view follows; if the
+        user has moved the view away from it, the view stays."""
+        before, self.marker = self.marker, t
+        if (before is not None and t is not None and self._part is None and self.zoomed()
+                and self._start <= before <= self._end and not self._start <= t <= self._end):
+            span = self._end - self._start
+            self.set_view(t - FOLLOW_MARGIN * span, t + (1 - FOLLOW_MARGIN) * span)
         self.update()
 
+    # ---- zoom ----
+    def view(self) -> tuple[float, float]:
+        return self._start, self._end
+
+    def zoomed(self) -> bool:
+        return self._end - self._start < self.duration
+
+    def show_all(self) -> None:
+        self.set_view(0.0, self.duration)
+
+    def set_view(self, start: float, end: float) -> None:
+        """Show ``start`` to ``end``, kept within the episode and at least MIN_SPAN long."""
+        span = min(max(end - start, MIN_SPAN), self.duration)
+        start = min(max(0.0, start), self.duration - span)
+        if (start, start + span) == (self._start, self._end):
+            return
+        self._start, self._end = start, start + span
+        self._frames_timer.start()
+        self.view_changed.emit()
+        self.update()
+
+    def wheelEvent(self, event) -> None:
+        notches = (event.angleDelta().y() or event.angleDelta().x()) / 120
+        zoom = bool(event.modifiers() & Qt.ControlModifier)
+        if self.duration <= 0 or self._part is not None or not (zoom or self.zoomed()):
+            event.ignore()
+            return
+        span = self._end - self._start
+        if zoom:
+            share = event.position().x() / self.width()
+            under = self._start + share * span  # stays under the pointer
+            span = min(max(span * ZOOM_STEP ** -notches, MIN_SPAN), self.duration)
+            self.set_view(under - share * span, under + (1 - share) * span)
+        else:
+            step = -notches * SCROLL_STEP * span
+            self.set_view(self._start + step, self._end + step)
+        event.accept()
+
+    def resizeEvent(self, event) -> None:
+        self._frames_timer.start()  # a wider bar may have room for more frames
+        super().resizeEvent(event)
+
     # ---- mouse ----
+    def _x(self, t: float) -> float:
+        return (t - self._start) / (self._end - self._start) * self.width()
+
     def _time_at(self, x: float) -> float:
-        return min(max(0.0, x / self.width() * self.duration), self.duration)
+        t = self._start + x / self.width() * (self._end - self._start)
+        return min(max(0.0, t), self.duration)
 
     def _span_px(self, c: Cut) -> tuple[float, float]:
-        return c.start / self.duration * self.width(), c.end / self.duration * self.width()
+        return self._x(c.start), self._x(c.end)
 
     def _part_at(self, x: float) -> str | None:
         """The part of the selected cut under ``x``. The ends reach GRAB_PX outside the cut
@@ -150,7 +232,8 @@ class Timeline(QWidget):
         self._dragging = True
         if self._part == "click":
             return  # only the selected cut can be dragged
-        self.dragged.emit(self._part, (x - self._press_x) / self.width() * self.duration)
+        self.dragged.emit(
+            self._part, (x - self._press_x) / self.width() * (self._end - self._start))
 
     def mouseReleaseEvent(self, event) -> None:
         if event.button() == Qt.LeftButton:
@@ -174,6 +257,12 @@ class Timeline(QWidget):
     # ---- frames ----
     def add_frame(self, t: float, image: QImage) -> None:
         self._frames[t] = image
+        if len(self._frames) > MAX_FRAMES + BASE_FRAMES:
+            base = {frame_time(i, BASE_FRAMES, self.duration) for i in range(BASE_FRAMES)}
+            middle = (self._start + self._end) / 2
+            extra = [f for f in self._frames if f not in base]
+            if extra:
+                del self._frames[max(extra, key=lambda f: abs(f - middle))]
         self._film = None
         self.update()
 
@@ -185,35 +274,79 @@ class Timeline(QWidget):
     def frame_count(self) -> int:
         return len(self._frames)
 
+    def _tiles(self) -> tuple[float, int, list[tuple[float, int]]]:
+        """How the pictures are laid out: the width of one, into how many equal parts of the
+        episode the frames are taken from, and per picture in view its x and its part.
+
+        The layout belongs to the episode, not to the view, so moving along slides it."""
+        whole = self.width() * self.duration / (self._end - self._start)
+        first = next(iter(self._frames.values()), None)
+        shape = 16 / 9 if first is None else first.width() / max(1, first.height())
+        count = max(1, round(whole / (BAR_HEIGHT * shape)))
+        parts = BASE_FRAMES
+        while parts < count:
+            parts *= 2
+        tile = whole / count
+        offset = self._start / self.duration * whole
+        shown = range(int(offset / tile), min(count, math.ceil((offset + self.width()) / tile)))
+        return tile, parts, [(i * tile - offset, int((i + 0.5) / count * parts)) for i in shown]
+
+    def missing_frames(self) -> list[float]:
+        """The frames a zoomed-in view needs and lacks, from its middle outwards. The
+        BASE_FRAMES of the whole episode are loaded without being asked for."""
+        if self.duration <= 0 or self.width() <= 0:
+            return []
+        _tile, parts, shown = self._tiles()
+        if parts == BASE_FRAMES:
+            return []
+        middle = (self._start + self._end) / 2
+        times = {frame_time(part, parts, self.duration) for _x, part in shown}
+        return sorted(times - self._frames.keys(), key=lambda t: abs(t - middle))
+
+    def _ask_frames(self) -> None:
+        times = self.missing_frames()
+        if times:
+            self.frames_wanted.emit(times)
+
+    def _picture(self, part: int, parts: int) -> tuple[QImage | None, bool]:
+        """The frame for a part, and whether it is the right one or only stands in."""
+        near = (part, part - 1, part + 1) if parts == BASE_FRAMES else (part,)
+        for i in near:
+            img = self._frames.get(frame_time(i, parts, self.duration))
+            if img is not None:
+                return img, True
+        if parts == BASE_FRAMES or not self._frames:
+            return None, False
+        t = frame_time(part, parts, self.duration)
+        return self._frames[min(self._frames, key=lambda f: abs(f - t))], False
+
     def _filmstrip(self) -> QPixmap:
-        """The frames side by side, kept until one arrives or the width changes: the marker
+        """The frames side by side, kept until one arrives or the view changes: the marker
         repaints the bar many times a second."""
         w, ratio = self.width(), self.devicePixelRatioF()
-        if self._film is not None and self._film_key == (w, ratio, self.duration):
+        key = (w, ratio, self.duration, self._start, self._end)
+        if self._film is not None and self._film_key == key:
             return self._film
         film = QPixmap(max(1, round(w * ratio)), round(BAR_HEIGHT * ratio))
         film.setDevicePixelRatio(ratio)
         film.fill(TRACK_COLOR)
         if self._frames and self.duration > 0:
-            first = next(iter(self._frames.values()))
-            count = max(1, round(w / (BAR_HEIGHT * first.width() / max(1, first.height()))))
-            tile = w / count
+            tile, parts, shown = self._tiles()
             p = QPainter(film)
             p.setRenderHint(QPainter.SmoothPixmapTransform)
-            for i in range(count):
-                middle = (i + 0.5) * self.duration / count
-                t = min(self._frames, key=lambda t: abs(t - middle))
-                if abs(t - middle) > self.duration / count + self.duration / MIN_FRAMES:
-                    continue  # its own frame has not arrived: better none than a wrong one
-                img = self._frames[t]
+            for x, part in shown:
+                img, right = self._picture(part, parts)
+                if img is None:
+                    continue
                 # fill the tile, cropping what does not fit
                 iw, ih = img.width(), img.height()
                 sw = min(iw, ih * tile / BAR_HEIGHT)
                 sh = min(ih, iw * BAR_HEIGHT / tile)
-                p.drawImage(QRectF(i * tile, 0, tile, BAR_HEIGHT), img,
+                p.setOpacity(1.0 if right else 0.35)
+                p.drawImage(QRectF(x, 0, tile, BAR_HEIGHT), img,
                             QRectF((iw - sw) / 2, (ih - sh) / 2, sw, sh))
             p.end()
-        self._film, self._film_key = film, (w, ratio, self.duration)
+        self._film, self._film_key = film, key
         return film
 
     # ---- painting ----
@@ -234,13 +367,15 @@ class Timeline(QWidget):
         p.restore()
         if self.duration > 0:
             self._paint_ruler(p)
-            if self.marker is not None:
+            if self.marker is not None and self._start <= self.marker <= self._end:
                 self._paint_marker(p, self.marker)
         p.end()
 
     def _paint_cut(self, p: QPainter, i: int) -> None:
         c, selected = self.cuts[i], i == self.selected
         x0, x1 = self._span_px(c)
+        if x1 < -3 or x0 > self.width() + 3:
+            return
         r = QRectF(x0, 0, max(3.0, x1 - x0), BAR_HEIGHT)
         color = STATUS_COLORS.get(c.status, STATUS_COLORS["proposed"])
         fill = QColor(color)
@@ -260,7 +395,8 @@ class Timeline(QWidget):
             return
         metrics = p.fontMetrics()
         width = metrics.horizontalAdvance(text) + LABEL_PAD
-        box = QRectF(r.center().x() - width / 2, (BAR_HEIGHT - metrics.height() - 4) / 2,
+        left, right = max(0.0, x0), min(float(self.width()), x1)  # the part in view
+        box = QRectF((left + right) / 2 - width / 2, (BAR_HEIGHT - metrics.height() - 4) / 2,
                      width, metrics.height() + 4)
         p.setPen(Qt.NoPen)
         p.setBrush(QColor(0, 0, 0, 150))  # readable over any frame
@@ -274,6 +410,7 @@ class Timeline(QWidget):
             return ""
         x0, x1 = self._span_px(self.cuts[i])
         grips = i == self.selected and x1 - x0 >= GRIPS_MIN_PX
+        x0, x1 = max(0.0, x0), min(float(self.width()), x1)
         room = int(x1 - x0 - (18 if grips else 6) - LABEL_PAD)
         text = self.fontMetrics().elidedText(self.labels[i], Qt.ElideRight, max(0, room))
         return text if text == self.labels[i] or len(text) > 3 else ""
@@ -284,15 +421,15 @@ class Timeline(QWidget):
         faint = QColor(color)
         faint.setAlpha(90)
         metrics = p.fontMetrics()
-        times = tick_times(self.duration, w)
-        if len(times) > 1:
+        span = self._end - self._start
+        if w > 0:
             p.setPen(QPen(faint, 1))
-            minor = times[1] / 4
-            for i in range(int(self.duration // minor) + 1):
-                x = i * minor / self.duration * w
+            minor = tick_step(span, w) / 4
+            for i in range(math.ceil(self._start / minor), int(self._end // minor) + 1):
+                x = self._x(i * minor)
                 p.drawLine(QPointF(x, BAR_HEIGHT + 4), QPointF(x, BAR_HEIGHT + 7))
-        for t in times:
-            x = min(t / self.duration * w, w - 1)
+        for t in tick_times(span, w, self._start):
+            x = min(self._x(t), w - 1)
             p.setPen(QPen(color, 1))
             p.drawLine(QPointF(x, BAR_HEIGHT + 3), QPointF(x, BAR_HEIGHT + 9))
             text = tick_label(t)
@@ -302,12 +439,14 @@ class Timeline(QWidget):
 
     def _paint_marker(self, p: QPainter, t: float) -> None:
         w = self.width()
-        x = min(max(1.0, t / self.duration * w), w - 1)
+        x = min(max(1.0, self._x(t)), w - 1)
         for color, width in ((QColor(0, 0, 0, 170), 4), (MARKER_COLOR, 2)):
             p.setPen(QPen(color, width))  # an outline first, to stand out on any frame
             p.drawLine(QPointF(x, 0), QPointF(x, BAR_HEIGHT + 8))
         metrics = p.fontMetrics()
         text = tick_label(int(t))  # seconds passed, as under the video
+        if self._end - self._start < 120:
+            text += f".{int(t * 10) % 10}"
         width = metrics.horizontalAdvance(text) + 12
         box = QRectF(min(max(0.0, x - width / 2), max(0.0, w - width)), BAR_HEIGHT + 8,
                      width, metrics.height() + 2)

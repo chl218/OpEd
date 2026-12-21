@@ -16,6 +16,7 @@ from PySide6.QtWidgets import (
     QMessageBox,
     QPushButton,
     QScrollArea,
+    QScrollBar,
     QVBoxLayout,
     QWidget,
 )
@@ -29,6 +30,7 @@ from .timeline_bar import Timeline
 MIN_GAP = 0.05
 ADD_CUT_SECONDS = 60.0
 DEFAULT_FPS = 24.0
+ZOOM_PAD = (5.0, 0.2)  # Zoom to cut: space on each side, at least s / share of the cut
 SAME_TIME = 0.0005  # s; closer than the shown milliseconds
 
 _TIME_RE = re.compile(r"^(?:(\d+):)?(\d+):(\d+(?:\.\d+)?)$")
@@ -222,7 +224,27 @@ class CutPanel(QWidget):
         col = QVBoxLayout(self)
         col.setContentsMargins(0, 0, 0, 0)
         col.setSpacing(12)
-        col.addWidget(Section("Timeline", self.timeline))
+        self.zoom_button = QPushButton("Zoom to cut")
+        self.zoom_button.setToolTip("Fill the time bar with the selected cut and a little around it")
+        self.zoom_button.clicked.connect(self.zoom_to_cut)
+        self.full_button = QPushButton("Full timeline")
+        self.full_button.setToolTip("Show the whole episode")
+        self.full_button.clicked.connect(self.timeline.show_all)
+        self.scroll = QScrollBar(Qt.Horizontal)
+        self.scroll.valueChanged.connect(self._on_scrolled)
+        self.timeline.view_changed.connect(self._on_view_changed)
+        zoom_row = QHBoxLayout()
+        zoom_row.addWidget(self.zoom_button)
+        zoom_row.addWidget(self.full_button)
+        zoom_row.addStretch(1)
+        bar = QWidget()
+        bar_col = QVBoxLayout(bar)
+        bar_col.setContentsMargins(0, 0, 0, 0)
+        bar_col.addLayout(zoom_row)
+        bar_col.addWidget(self.timeline)
+        bar_col.addWidget(self.scroll)
+        self._on_view_changed()
+        col.addWidget(Section("Timeline", bar))
         col.addWidget(Section("Cuts", cuts), 1)
         self._update_enabled()
 
@@ -364,6 +386,27 @@ class CutPanel(QWidget):
     def _shown(self, t: float) -> float:
         """``t``, but never past the last frame: there is no picture at the very end."""
         return max(0.0, min(t, self.duration - self.frame_step()))
+
+    def zoom_to_cut(self) -> None:
+        c = self._current()
+        if c is not None:
+            pad = max(ZOOM_PAD[0], ZOOM_PAD[1] * (c.end - c.start))
+            self.timeline.set_view(max(0.0, c.start - pad), min(self.duration, c.end + pad))
+
+    def _on_view_changed(self) -> None:
+        start, end = self.timeline.view()
+        self.scroll.blockSignals(True)  # in ms
+        self.scroll.setPageStep(round((end - start) * 1000))
+        self.scroll.setSingleStep(max(1, round((end - start) * 100)))
+        self.scroll.setRange(0, round((self.timeline.duration - (end - start)) * 1000))
+        self.scroll.setValue(round(start * 1000))
+        self.scroll.blockSignals(False)
+        self.scroll.setEnabled(self.timeline.zoomed())
+        self.full_button.setEnabled(self.timeline.zoomed())
+
+    def _on_scrolled(self, ms: int) -> None:
+        start, end = self.timeline.view()
+        self.timeline.set_view(ms / 1000, ms / 1000 + end - start)
 
     def _on_position_changed(self, t: float) -> None:
         if self.project is not None:
@@ -600,6 +643,7 @@ class CutPanel(QWidget):
     def _update_enabled(self) -> None:
         self.add_button.setEnabled(self.project is not None)
         self.ref_button.setEnabled(self._current() is not None)
+        self.zoom_button.setEnabled(self._current() is not None)
 
     def row_texts(self) -> list[str]:
         out = []

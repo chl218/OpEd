@@ -368,6 +368,7 @@ class MainWindow(QMainWindow):
         self.cut_panel.changed.connect(self._on_cuts_changed)
         self.thumbs = ThumbLoader(self)
         self.thumbs.frame_ready.connect(self.cut_panel.timeline.add_frame)
+        self.cut_panel.timeline.frames_wanted.connect(self.thumbs.load_more)
         right = QWidget()
         right_col = QVBoxLayout(right)
         right_col.setContentsMargins(0, 0, 0, 0)
@@ -872,10 +873,11 @@ class MainWindow(QMainWindow):
         self._refresh_list()
         cp = self.cut_panel
         if cp.project is self.project and cp.file in self.project.episodes:
-            keep = cp.selected
+            keep, view = cp.selected, cp.timeline.view()
             cp.set_episode(self.project, cp.file, cp.duration, cp.fps)
             if keep >= 0:
                 cp.select(keep)
+            cp.timeline.set_view(*view)
 
     # ---- scan ----
     def _scan_selected(self) -> None:

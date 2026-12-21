@@ -2,18 +2,19 @@ import json
 from pathlib import Path
 
 import pytest
-from PySide6.QtCore import QEvent, QPointF, Qt
-from PySide6.QtGui import QColor, QImage, QMouseEvent
+from PySide6.QtCore import QEvent, QPoint, QPointF, Qt
+from PySide6.QtGui import QColor, QImage, QMouseEvent, QWheelEvent
 from PySide6.QtTest import QTest
 from PySide6.QtWidgets import QApplication, QPushButton
 
 from conftest import FakePlayer, raise_
 from oped.gui import cut_panel, main_window
 from oped.gui.cut_panel import CutPanel, edge_plan, format_time, parse_time
-from oped.gui.timeline_bar import BAR_HEIGHT, Timeline, tick_label, tick_times
+from oped.gui.timeline_bar import BAR_HEIGHT, MAX_FRAMES, MIN_SPAN, Timeline, tick_label, tick_times
 from oped.gui.main_window import MainWindow
 from oped.media import MediaInfo
 from oped.project import Cut, EpisodeState, Project
+from oped.thumbs import thumb_times
 
 
 def project_with(names):
@@ -1198,16 +1199,17 @@ def test_time_bar_shows_the_frames_under_the_cuts(qtbot):
     qtbot.addWidget(bar)
     bar.resize(1000, bar.height())
     bar.set_data(1000, [Cut("a", 600, 800)], 0, ["OP 1"])
-    empty = _pixel(bar, 100)
-    bar.add_frame(125.0, _solid("red"))
-    bar.add_frame(875.0, _solid("blue"))
-    assert _pixel(bar, 100) == QColor("red") and _pixel(bar, 900) == QColor("blue")
-    assert _pixel(bar, 500) == empty  # its frame is not loaded yet: no wrong picture
-    bar.add_frame(625.0, _solid("blue"))
+    empty = _pixel(bar, 150)
+    grid = thumb_times(1000, 24)
+    bar.add_frame(grid[3], _solid("red"))  # 146 s
+    bar.add_frame(grid[20], _solid("blue"))  # 854 s
+    assert _pixel(bar, 150) == QColor("red") and _pixel(bar, 850) == QColor("blue")
+    assert _pixel(bar, 550) == empty  # its frame is not loaded yet: no wrong picture
+    bar.add_frame(grid[15], _solid("blue"))  # 646 s
     tinted = _pixel(bar, 640)
     assert tinted != QColor("blue") and tinted.blue() > 60  # the cut lets the frame show
     bar.clear_frames()
-    assert _pixel(bar, 100) == empty
+    assert _pixel(bar, 150) == empty
 
 
 def test_panel_clear_drops_the_frames_but_a_refresh_keeps_them(qtbot):
@@ -1281,3 +1283,147 @@ def test_player_time_in_a_generated_clip_is_episode_time(qtbot, monkeypatch):
     mp.pos, mp.dur = 2000, 5000  # the clip's own time and length
     mp.positionChanged.emit(2000)
     assert pl.time_label.text() == "1:07"
+
+
+# ---------------------------------------------------------------- zoom
+
+def _wheel(w, x, notches, ctrl=True):
+    pos = QPointF(x, 10)
+    QApplication.sendEvent(w, QWheelEvent(
+        pos, w.mapToGlobal(pos), QPoint(), QPoint(0, 120 * notches), Qt.NoButton,
+        Qt.ControlModifier if ctrl else Qt.NoModifier, Qt.NoScrollPhase, False))
+
+
+def test_ctrl_wheel_zooms_around_the_pointer(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    assert bar.view() == (0, 1000) and not pn.full_button.isEnabled()
+    _wheel(bar, 250, 3)
+    start, end = bar.view()
+    assert end - start < 600 and start + 0.25 * (end - start) == pytest.approx(250)
+    assert pn.full_button.isEnabled()
+    _wheel(bar, 250, 100)
+    assert bar.view()[1] - bar.view()[0] == pytest.approx(MIN_SPAN)
+    _wheel(bar, 900, -100)  # all the way out, wherever the pointer is
+    assert bar.view() == (0, 1000)
+
+
+def test_plain_wheel_and_scroll_bar_move_along_when_zoomed(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    _wheel(bar, 500, -1, ctrl=False)
+    assert bar.view() == (0, 1000) and not pn.scroll.isEnabled()
+    bar.set_view(400, 500)
+    _wheel(bar, 500, -1, ctrl=False)
+    assert bar.view() == pytest.approx((410, 510)) and pn.scroll.isEnabled()
+    _wheel(bar, 500, 100, ctrl=False)
+    assert bar.view() == pytest.approx((0, 100))
+    pn.scroll.setValue(pn.scroll.maximum())
+    assert bar.view() == pytest.approx((900, 1000))
+    bar.set_view(400, 500)
+    assert pn.scroll.value() == pytest.approx(0.4 * 1000 * 1000, abs=1)
+
+
+@pytest.mark.parametrize("cut,view", [
+    ((200, 300), (180, 320)),   # a fifth of the cut's length on each side
+    ((500, 510), (495, 515)),   # at least 5 s
+    ((900, 1000), (880, 1000)), # not past the end of the file
+    ((0, 100), (0, 120)),
+])
+def test_zoom_to_cut_and_back(qtbot, cut, view):
+    p, pn, bar = _bar(qtbot, [Cut("a", *cut)])
+    pn.zoom_button.click()
+    assert bar.view() == pytest.approx(view)
+    pn.full_button.click()
+    assert bar.view() == (0, 1000)
+
+
+def test_zoom_to_cut_needs_a_selected_cut(qtbot):
+    p, pn, bar = _bar(qtbot, [], selected=0)
+    assert not pn.zoom_button.isEnabled()
+
+
+def test_mouse_works_in_the_zoomed_view(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    bar.set_view(150, 350)  # 1 px is 0.2 s
+    _drag(bar, 255, 305)  # the start edge, now at x = 250
+    c = p.episodes["E1.mkv"].cuts[0]
+    assert (c.start, c.end) == pytest.approx((210, 300))
+    _mouse(bar, QEvent.MouseButtonPress, 50)
+    _mouse(bar, QEvent.MouseButtonRelease, 50)
+    assert bar.marker == pytest.approx(160)
+    assert bar.view() == (150, 350)
+
+
+def test_view_stays_put_while_dragging_past_its_edge(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    bar.set_view(150, 350)
+    _drag(bar, 749, 1249)  # the end edge, 100 s to the right and out of view
+    assert p.episodes["E1.mkv"].cuts[0].end == pytest.approx(400)
+
+
+def test_selecting_a_cut_out_of_view_brings_it_in(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300), Cut("b", 800, 860)])
+    pn.zoom_button.click()
+    pn.select_relative(1)
+    start, end = bar.view()
+    assert start < 800 and end > 860 and end - start == pytest.approx(140)
+    pn.select(0)
+    pn.select(0)
+    bar.set_view(600, 700)
+    pn.nudge(0.1)  # not a new selection: the view is the user's
+    assert bar.view() == (600, 700)
+
+
+def test_view_follows_playback_but_not_when_moved_away(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    bar.set_view(100, 200)
+    pn.player.position_changed.emit(199.0)
+    assert bar.view() == (100, 200)
+    pn.player.position_changed.emit(200.5)  # runs out of the view
+    start, end = bar.view()
+    assert start < 200.5 < end and end - start == pytest.approx(100)
+    bar.set_view(700, 800)  # the user looks elsewhere
+    pn.player.position_changed.emit(201.0)
+    assert bar.view() == (700, 800)
+
+
+def test_zoom_survives_a_refresh_but_not_another_episode(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    pn.zoom_button.click()
+    pn.set_episode(p, "E1.mkv", 1000, 24.0)
+    assert bar.view() == pytest.approx((180, 320))
+    pn.clear()
+    pn.set_episode(p, "E1.mkv", 1000, 24.0)
+    assert bar.view() == (0, 1000)
+
+
+def test_tick_times_in_a_zoomed_view():
+    assert tick_times(100, 720, start=395) == [400.0 + 10 * i for i in range(10)]
+
+
+def test_zooming_in_asks_for_the_frames_in_view(qtbot):
+    p, pn, bar = _bar(qtbot, [Cut("a", 200, 300)])
+    wanted = []
+    bar.frames_wanted.connect(wanted.append)
+    for i in range(24):
+        bar.add_frame((i + 0.5) * 1000 / 24, _solid("red"))
+    bar.set_view(180, 330)
+    bar.set_view(180, 320)  # still turning the wheel: asked once, for where it stops
+    qtbot.waitUntil(lambda: len(wanted) > 0, timeout=2000)
+    assert len(wanted) == 1 and 5 <= len(wanted[0]) <= 60
+    margin = 1000 / 24
+    assert all(180 - margin < t < 320 + margin for t in wanted[0])
+    dim = _pixel(bar, 40)
+    assert dim != QColor("red")  # an overview frame stands in, dimmed
+    for t in wanted[0]:
+        bar.add_frame(t, _solid("blue"))
+    assert _pixel(bar, 40) == QColor("blue")
+    bar.set_view(181, 321)
+    qtbot.wait(400)
+    assert sum(len(w) for w in wanted[1:]) <= 2  # those already there are not asked again
+    bar.show_all()
+    assert _pixel(bar, 40) == QColor("red")
+    for start in range(0, 900, 20):  # looking around a lot does not pile up pictures
+        bar.set_view(start, start + 20)
+        for t in bar.missing_frames():
+            bar.add_frame(t, _solid("blue"))
+    assert bar.frame_count() <= MAX_FRAMES + 24

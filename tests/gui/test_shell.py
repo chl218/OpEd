@@ -520,7 +520,7 @@ def test_frames_of_the_selected_episode_reach_the_time_bar(qtbot, tmp_path, wind
     calls = []
     gate = threading.Event()
 
-    def fake(tools, path, t):
+    def fake(tools, path, t, exact=False):
         calls.append(path.name)
         if path.name == "E1.mkv":
             gate.wait(5)
@@ -545,6 +545,16 @@ def test_frames_of_the_selected_episode_reach_the_time_bar(qtbot, tmp_path, wind
     window.episode_list.setCurrentRow(1)  # seen before: at once, without ffmpeg
     assert bar.frame_count() == thumb_loader.THUMB_COUNT
     assert calls.count("E2.mkv") == thumb_loader.THUMB_COUNT
+    exact = []
+    monkeypatch.setattr(thumb_loader, "thumbnail",
+                        lambda tools, path, t, exact_=None, **k: exact.append((path.name, t, k)) or _png(img))
+    bar.frames_wanted.emit([40.1, 40.2])  # zoomed in
+    qtbot.waitUntil(lambda: bar.frame_count() == thumb_loader.THUMB_COUNT + 2, timeout=5000)
+    assert exact == [("E2.mkv", 40.1, {"exact": True}), ("E2.mkv", 40.2, {"exact": True})]
+    window.action_clear.trigger()
+    bar.frames_wanted.emit([1.0])  # nothing open: ignored
+    QThreadPool.globalInstance().waitForDone(5000)
+    assert len(exact) == 2
 
 
 def _png(img):

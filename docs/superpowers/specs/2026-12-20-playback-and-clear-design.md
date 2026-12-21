@@ -114,3 +114,11 @@ Fourth round, same day:
 - **Select all / Deselect all** in the export window. Export is disabled with nothing ticked.
 - **Smart cut supports AV1.** It refused every AV1 file, and the exact re-encode fallback would
   have turned 10-bit AV1 into 10-bit H.264. Both now stay AV1 at the source's bit depth.
+Fifth round, 2026-12-21:
+
+- **Zoom on the time bar.** Ctrl + mouse wheel zooms around the pointer, down to 2 s. Zoomed
+  in, the wheel alone or a scroll bar moves along, exact frames are loaded for the part shown
+  (an overview frame stands in, dimmed, until then), and the view follows playback unless the
+  user moved it away. Selecting a cut that is out of view brings it in.
+- **Zoom to cut** shows the selected cut with a fifth of its length, at least 5 s, on each side.
+- **Full timeline** shows the whole episode.

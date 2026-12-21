@@ -27,3 +27,13 @@ def test_thumbnail_is_the_frame_at_that_time(tools, tmp_path):
         assert getattr(c, channel)() > 200 and c.green() < 60
     with pytest.raises(FfmpegError):
         thumbnail(tools, v, 500.0)  # past the end: no frame
+
+
+def test_exact_thumbnail_is_not_the_keyframe_before(tools, tmp_path):
+    """Zoomed in, a picture stands for a few seconds: the keyframe before may be another scene."""
+    from PySide6.QtGui import QImage
+
+    v = make_color_video(tools, tmp_path / "long gop.mkv", [("red", 6), ("blue", 6)], gop=1000)
+    img = QImage.fromData(thumbnail(tools, v, 9.0, exact=True))
+    c = img.pixelColor(img.width() // 2, img.height() // 2)
+    assert c.blue() > 200 and c.red() < 60
